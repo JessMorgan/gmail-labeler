@@ -20,10 +20,16 @@ from .attribution import SIDECAR_FILTERS, SIDECAR_LABELS, parse_attribution
 from .gmail_import import DEFAULT_QUERY
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .config import Config
     from .corpus_store import CorpusStore
     from .gmail_client import FilterInfo, GmailClient
-    from .gmail_import import GmailImportStats
+    from .gmail_import import (  # the progress pair is annotations only
+        GmailImportStats,
+        ImportOutcome,
+        ProgressSnapshot,
+    )
     from .label_sync import FullResyncStats, SyncStats
 
 app = typer.Typer(
@@ -177,12 +183,59 @@ _BIRTH_NOTE_DRY = (
 )
 
 
-def _render_failures(failed: list[tuple[str, str]]) -> None:
-    """Failure detail shared by every dataset report (20-line cap, stderr)."""
+def _echo_stderr(line: str) -> None:
+    """Plain err-stream echo — the default emit for ``_render_failures``."""
+    typer.echo(line, err=True)
+
+
+def make_guarded_emit() -> Callable[[str], None]:
+    """Guarded stderr channel for the #61 progress seam — one instance per
+    run-owned stderr surface: a report's progress lines and its failure
+    list share one instance so they agree on whether the pipe is dead
+    (the standalone command and the composite gmail pass each own their
+    own). The first BrokenPipeError — e.g.
+    `dataset import-gmail -v 2>&1 | head` — permanently closes the channel
+    (#52's guard-precedence style: the first failure decides; no repeated
+    attempts against a dead pipe, no spam, no traceback) and the run
+    continues to its typed outcome. Callback safety is the ADAPTER's duty
+    (engine contract: callbacks must not raise); any OTHER write error
+    (ENOSPC) is a real defect and propagates fail-loud."""
+    closed = False
+
+    def emit(line: str) -> None:
+        nonlocal closed
+        if closed:
+            return
+        try:
+            typer.echo(line, err=True)
+        except BrokenPipeError:
+            closed = True
+
+    return emit
+
+
+def _render_failures(
+    failed: list[tuple[str, str]],
+    *,
+    emit: Callable[[str], None] | None = None,
+    normalize: bool = False,
+) -> None:
+    """Failure detail for the dataset reports (20-line cap, stderr).
+
+    Two postures, one renderer: the import-gyb and sync-labels reports
+    (standalone and the ``_sync_labels_pass`` twin) keep the default —
+    plain err-stream echo, ids raw as stored. The Gmail Import reports
+    (standalone and the ``_import_gmail_pass`` composite) pass a guarded
+    `emit` plus ``normalize=True``: ids print in store-key
+    (lowercase) form and a dead stderr pipe costs the listing, never the
+    run or its typed exit (#61)."""
+    emit_line = emit if emit is not None else _echo_stderr
     for message_id, reason in failed[:20]:
-        typer.echo(f"  failed {message_id}: {reason}", err=True)
+        emit_line(
+            f"  failed {message_id.lower() if normalize else message_id}: {reason}"
+        )
     if len(failed) > 20:
-        typer.echo(f"  ... and {len(failed) - 20} more", err=True)
+        emit_line(f"  ... and {len(failed) - 20} more")
 
 
 def _import_gmail_client(config: Config) -> GmailClient:
@@ -270,6 +323,21 @@ def dataset_import_gmail(
             "append-new-messages contract"
         ),
     ),
+    verbose: int = typer.Option(
+        0,
+        "--verbose",
+        "-v",
+        count=True,
+        metavar="",  # count option: the inferred <int> metavar would
+        # advertise a value the flag never takes
+        help=(
+            "Repeat for more progress on STDERR (no value): -v one page "
+            "summary per completed page, plus one final line when the loop "
+            "returns early (max-messages bound or page-fetch failure); -vv "
+            "adds per-message outcome lines; stdout and exit codes are "
+            "unchanged at every level (ticket #61)"
+        ),
+    ),
 ) -> None:
     """Import labeled mail from the Gmail API into the corpus.
 
@@ -295,6 +363,40 @@ def dataset_import_gmail(
     )
     store = CorpusStore(cfg.corpus.dir)
     _dataset_store_modes(store)
+    # Opt-in progress (#61): the engine stays I/O-free and hands frozen
+    # ProgressSnapshots here; ALL printing lives in this adapter. STDERR on
+    # purpose — the stdout summary is a machine-parseable contract at every
+    # level. Level 0 wires nothing (byte-identical default run, pinned),
+    # with two blessed carve-outs on this channel: the failure list
+    # prints store-key (lowercase) ids, and a dead stderr pipe costs the
+    # echoes, never the run or its typed exit.
+    #
+    # Callback safety is the ADAPTER's duty (engine contract: callbacks must
+    # not raise): ONE make_guarded_emit() instance guards the whole stderr
+    # surface of this run — progress lines AND the post-run failure list
+    # share its closed flag (guard semantics in the factory's docstring).
+    _emit = make_guarded_emit()
+
+    def _page_line(snap: ProgressSnapshot) -> None:
+        _emit(
+            f"import-gmail: page scanned={snap.scanned} written={snap.written} "
+            f"skipped_present={snap.skipped_present} "
+            f"skipped_draft_chat={snap.skipped_draft_chat} "
+            # bootstrap blips happened BEFORE the loop, so the engine's
+            # retried= excludes them while the stdout summary merges them:
+            # the snapshot's derived retried_total is the ONE merge, so
+            # every -v line and the summary share one scale — #62 must
+            # call the same, never a hand-rolled offset (both retry
+            # sources pinned in test_cli)
+            f"retried={snap.retried_total(bootstrap.retried)} "
+            f"failed={snap.failed_count}"
+        )
+
+    def _message_line(message_id: str, outcome: ImportOutcome) -> None:
+        _emit(f"import-gmail: {message_id} {outcome}")
+
+    on_page = _page_line if verbose >= 1 else None
+    on_message = _message_line if verbose >= 2 else None
     try:
         write_filters_snapshot(store, filters)
         write_labels_snapshot(store, id_to_name)
@@ -304,6 +406,8 @@ def dataset_import_gmail(
             id_to_name=id_to_name,
             query=query,
             max_messages=max_messages,
+            on_page=on_page,
+            on_message=on_message,
         )
     except GmailAuthError as e:  # revoked token mid-run: the fix is human
         typer.echo(f"auth: {e}", err=True)
@@ -319,7 +423,11 @@ def dataset_import_gmail(
         f"retried={stats.retried} failed={len(stats.failed)}"
     )
     if stats.failed:
-        _render_failures(stats.failed)
+        # the failure list shares the guarded stderr channel and the
+        # store-key (lowercase) id form of the -vv events (#61:
+        # one _render_failures for every dataset report — same 20-line cap
+        # and overflow line; this call site only picks the posture)
+        _render_failures(stats.failed, emit=_emit, normalize=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT)  # never silently partial
     if also_sync_labels:
         _sync_labels_pass(client, store, id_to_name=id_to_name)
@@ -647,7 +755,11 @@ def _import_gmail_pass(
         f"skipped_present={stats.skipped_present} retried={stats.retried} "
         f"failed={len(stats.failed)}"
     )
-    _render_failures(stats.failed)
+    # gmail-origin failures get the standalone import's posture (#61):
+    # store-key (lowercase) ids on a guarded channel — a fresh
+    # emit, this pass owns its own stderr closure; sync's OWN failures
+    # (_sync_labels_pass) stay raw and plain
+    _render_failures(stats.failed, emit=make_guarded_emit(), normalize=True)
     if stats.failed:
         raise typer.Exit(code=_OPERATION_ERROR_EXIT)  # never silently partial
 

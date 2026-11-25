@@ -216,3 +216,17 @@ written by the backup) — while `mime_date` is sender-claimed and
 `unknown` is legacy; the two server forms must not be
 treated as different trust classes by a split-builder.
 _Avoid_: date source, timestamp origin
+
+**Progress Seam**:
+The contract through which Acquisition Engines report in-flight progress:
+engines compute counts and hand immutable count-snapshots to callbacks;
+all rendering is an Adapter's duty. A *Written* outcome means durable —
+the revision is stored, not merely attempted. No message bodies cross the
+seam (Invariant 5).
+_Avoid_: "progress bar" for the seam (a bar is one consumer).
+
+**Import Outcome**:
+The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
+*Present* (already there — the skip-present gate made retry harmless),
+*Policy Skip* (excluded at ingest by policy, e.g. draft/chat traffic),
+*Failed* (not durably recorded this run; reported by id).

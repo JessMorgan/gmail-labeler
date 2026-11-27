@@ -562,7 +562,12 @@ def dataset_import_gyb(
     two ingest layers).
     """
     from .corpus_store import CorpusError, CorpusStore
-    from .gyb_import import DB_FILENAME, GybImportError, import_gyb
+    from .gyb_import import (
+        DB_FILENAME,
+        GybImportError,
+        GybProgressSnapshot,
+        import_gyb,
+    )
 
     cfg = _load_config(config)
     if path is not None and not path.strip():
@@ -592,7 +597,7 @@ def dataset_import_gyb(
         _bar = ProgressBar(file=_stream, title="import-gyb")
         _bar.start()
 
-    def _progress_tick(snap) -> None:
+    def _progress_tick(snap: GybProgressSnapshot) -> None:
         if _bar is not None:
             _bar.update(
                 scanned=snap.scanned,
@@ -608,7 +613,9 @@ def dataset_import_gyb(
     on_row = None
     if _bar is not None:
 
-        def _row_tick(snap, message_id: str) -> None:
+        def _row_tick(snap: GybProgressSnapshot, message_id: str) -> None:
+            # the row id rides the callback as a separate argument (never
+            # the snapshot) but does not belong on the bar's visual surface
             _progress_tick(snap)
 
         on_row = _row_tick

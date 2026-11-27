@@ -8,10 +8,10 @@ opt-in and stdout stays byte-identical to the default run (the summary
 line remains the machine-parseable final record); the bar never writes
 to stdout.
 
-QUIET — silenced without error when callers cannot show a bar: the CLI
-body decides that (stream not a TTY, -v/-vv active, --json-style output)
-and hands the bar quiet=True. The engine is never told the bar exists;
-the bar is a pure rendering of the same accounting, on the same scale.
+QUIET — callers that cannot show a bar leave the bar unconstructed
+entirely (the CLI never builds one); the ``quiet`` flag exists for
+embedders and tests. The engine is never told the bar exists; the bar
+is a pure rendering of the same accounting, on the same scale.
 """
 
 from __future__ import annotations
@@ -21,7 +21,13 @@ from collections.abc import Callable
 from typing import TextIO
 
 from rich.console import Console
-from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+)
 
 
 class _BarConsole(Console):
@@ -51,11 +57,15 @@ class ProgressBar:
 
     Lifecycle: :meth:`start` enters the live display, :meth:`update`
     re-renders at most ``min_interval`` apart, :meth:`close` erases the
-    display. A BrokenPipeError anywhere closes the bar PERMANENTLY (the
-    #61 guarded-channel posture, mirroring make_guarded_emit: the first
+    display. A dead stderr channel closes the bar PERMANENTLY (the #61
+    guarded-channel posture, mirroring make_guarded_emit: the first
     failure decides — no re-attempts against a dead pipe, no spam, never
-    a crashed import); any other write error propagates (real defect,
-    fail-loud).
+    a crashed import). In production rich itself swallows the pipe error
+    (``_BarConsole.on_broken_pipe`` flips the console quiet and progress
+    stops rendering, never a raise); the ``except BrokenPipeError``
+    handlers are defensive for console implementations that let the error
+    propagate — the permanent-close posture holds either way. Any other
+    write error propagates (real defect, fail-loud).
     """
 
     def __init__(
@@ -89,6 +99,7 @@ class ProgressBar:
             return
         self._progress = Progress(
             BarColumn(style="grey23", complete_style="bright_green"),
+            MofNCompleteColumn(),
             TextColumn("{task.description}"),
             TimeElapsedColumn(),
             console=self._console,
@@ -99,7 +110,7 @@ class ProgressBar:
         )
         try:
             self._progress.__enter__()
-        except BrokenPipeError:
+        except BrokenPipeError:  # defensive — _BarConsole swallows in prod
             # dead pipe before the first frame: the bar never opens; the
             # run continues silently (#61 discipline)
             self._progress = None
@@ -134,7 +145,7 @@ class ProgressBar:
             return
         self._last_render = at
         description = (
-            f"scanned={scanned} written={written} "
+            f"{self._title} scanned={scanned} written={written} "
             f"skipped_present={skipped_present} "
             f"skipped_draft_chat={skipped_draft_chat} failed={failed}"
         )
@@ -148,7 +159,7 @@ class ProgressBar:
                 description=description,
             )
             self._progress.refresh()
-        except BrokenPipeError:
+        except BrokenPipeError:  # defensive — _BarConsole swallows in prod
             self._closed = True
 
     def close(self) -> None:
@@ -157,7 +168,7 @@ class ProgressBar:
             return
         try:
             self._progress.__exit__(None, None, None)
-        except BrokenPipeError:
+        except BrokenPipeError:  # defensive — _BarConsole swallows in prod
             self._closed = True
         finally:
             self._progress = None

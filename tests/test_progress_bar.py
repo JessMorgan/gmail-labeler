@@ -103,3 +103,32 @@ def test_dead_pipe_closes_the_bar_permanently() -> None:
     bar.update(scanned=2, written=2, skipped_present=0, skipped_draft_chat=0, failed=0)
     bar.close()
     # quiet flag: no exception escaped anywhere
+
+
+def test_determinate_bar_renders_mofn_and_indeterminate_shows_question_mark() -> None:
+    stream = _stream()
+    bar = ProgressBar(file=stream, title="t", cols=200)
+    bar.start()
+    bar.update(
+        scanned=1,
+        written=1,
+        skipped_present=0,
+        skipped_draft_chat=0,
+        failed=0,
+        total=1,
+    )
+    assert "1/1" in stream.getvalue()  # determinate: completed/total
+    bar.close()
+
+    stream2 = _stream()
+    bar2 = ProgressBar(file=stream2, title="t", cols=200)
+    bar2.start()
+    bar2.update(
+        scanned=3,
+        written=2,
+        skipped_present=1,
+        skipped_draft_chat=0,
+        failed=0,
+    )
+    assert "3/?" in stream2.getvalue()  # indeterminate: the total is unknown
+    bar2.close()

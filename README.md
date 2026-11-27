@@ -122,22 +122,28 @@ Every command takes `--config PATH`. `dataset import-gmail` takes `--query`
 runs), and `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
 completed page, `-vv` adds per-message outcome lines; a final line is also
 printed when the loop returns early — max-messages bound or page-fetch
-failure — while an exception abort prints nothing extra). `--progress` additionally renders a live rich progress bar on STDERR
-(opt-in, both `import-gmail` and `import-gyb`): one transient line carrying
-the same one-scale counters as the `-v` lines and the stdout summary
-(`scanned`/`written`/`skipped_present`/`skipped_draft_chat`/`failed`, plus
-`retried=` for Gmail via the snapshot's `retried_total` — the one retry-total
-merge, never a hand-rolled offset). The bar renders only on a real TTY: it
-is suppressed silently — no bar, no error — when stderr is not a TTY, when
-`-v`/`-vv` is active (the explicit progress lines win and keep rendering),
-or on `--json`-style output paths (a reserved suppression rule — neither
-command takes `--json` today). stdout stays byte-identical to the
-default run and exit codes are unchanged; the bar's own stderr channel
-never raises past the first failed write (the #61 dead-pipe posture). stdout and exit
+failure — while an exception abort prints nothing extra). stdout and exit
 codes are unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines and this import's own failure list — a dead stderr
 pipe costs the echoes, never the run or its typed exit, and failure-list
-ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
+ids print in store-key (lowercase) form.
+
+`--progress` (both `import-gmail` and `import-gyb`, opt-in, default off)
+additionally renders a live rich progress bar on STDERR: one transient
+line carrying the same one-scale counters as the `-v` lines and the stdout
+summary (`scanned`/`written`/`skipped_present`/`skipped_draft_chat`/`failed`,
+plus `retried=` for Gmail via the snapshot's `retried_total` — the one
+retry-total merge, never a hand-rolled offset). The bar renders only on a
+real TTY: it is suppressed silently — no bar, no error — when stderr is
+not a TTY, when `-v`/`-vv` is active (explicit progress lines win and keep
+rendering), or on `--json`-style output paths (a reserved suppression rule —
+neither command takes `--json` today). The bar is page-granular for Gmail
+(the snapshot cadence) and row-granular for GYB (its `on_row`); GYB is
+determinate (the exact msg-db row count as its total), Gmail is indeterminate
+(the seam exposes no total; the mailbox estimate is a slop number we never
+fake). stdout stays byte-identical to the default run and exit codes are
+unchanged; the bar's own stderr channel never raises past the first failed
+write (the #61 dead-pipe posture). DRAFT and CHAT are deliberately
 out of the import — with Additive-only + skip-present and the append-only
 corpus, including them would be a permanent one-way door. Exclusion is
 two-layer: the query carries the documented `-in:draft` token, and the ingest
@@ -171,7 +177,7 @@ seed is available); import never advances an existing cursor, and
 `--path`, `--max-messages`, `--system-labels` (comma-separated extras — the
 delimiter is a comma, so label names containing commas cannot be expressed
 via the flag), and `--progress` (the bar: determinate — the exact msg-db
-row count as its total — same suppression rules as above); it does
+row count as its total — same TTY/silent-downgrade rules as above); it does
 not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail

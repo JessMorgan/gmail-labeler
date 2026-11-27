@@ -234,7 +234,8 @@ to stdout, silenced silently (not errored) whenever it cannot be shown
 (non-TTY stderr, `-v`/`-vv` active, `--json`-style output). GYB renders a
 determinate bar (the index's exact row count); Gmail renders an
 indeterminate one (the seam exposes no total).
-_Avoid_: "live progress" as the seam's name (a bar is one consumer).
+_Avoid_: "spinner", "progress output", "live progress" (each a different
+feature or a different layer's name).
 
 **Import Outcome**:
 The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),

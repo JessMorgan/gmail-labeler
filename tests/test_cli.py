@@ -3607,7 +3607,10 @@ def test_sync_labels_also_import_gmail_store_fault_exits_5_keeps_sync(
 def _install_tty(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand in for the TTY gate: CliRunner's captured stderr is not a TTY, so
     the bar's ``sys.stderr.isatty()`` gate would downgrade. Patching the
-    capture class's ``isatty`` to True makes the gate pass."""
+    capture class's ``isatty`` to True makes the gate pass. Fragility (review
+    NIT, accepted): this patches typer's private capture class — a real pty
+    would be more robust but is overkill for a unit test; the patch is
+    monkeypatch-scoped and restored after the test."""
     import typer.testing
 
     monkeypatch.setattr(typer.testing._NamedTextIOWrapper, "isatty", lambda self: True)
@@ -3616,8 +3619,9 @@ def _install_tty(monkeypatch: pytest.MonkeyPatch) -> None:
 def _install_progress_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the bar's throttle clock advance a full second per fire so EVERY
     fire renders (a real 100 ms throttle would suppress a fast test run's
-    later frames). The bar captures ``time.monotonic`` at construction, so the
-    patch must be in place before the invoke."""
+    later frames). The bar resolves its default clock through the module-level
+    ``_default_now`` indirection (NOT stdlib time.monotonic directly), so the
+    patch is scoped to the progress module, not process-wide."""
     import gmail_labeler.progress as progress_mod
 
     state = {"n": 0}
@@ -3626,7 +3630,7 @@ def _install_progress_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         state["n"] += 1
         return float(state["n"])
 
-    monkeypatch.setattr(progress_mod.time, "monotonic", _clock)
+    monkeypatch.setattr(progress_mod, "_default_now", _clock)
 
 
 def _install_boom_raw_stderr(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -3900,3 +3904,68 @@ def test_import_gyb_progress_survives_broken_pipe(
     assert "written=1" in result.stdout
     assert len(attempts) == 1  # the first failure closes the bar
     assert "Traceback" not in (result.stdout + result.stderr)
+
+
+def test_import_gyb_progress_corrupt_db_exits_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the opt-in count is a DB read too (review MAJOR): a corrupt
+    # msg-db.sqlite with --progress must take the SAME typed exit-5 path as
+    # the identical run without --progress — never an unhandled traceback
+    # (exit 1). The count lives inside the try, so its GybImportError lands
+    # in the typed handler.
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    (gyb / "msg-db.sqlite").write_bytes(b"this is not a sqlite database at all")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    _install_tty(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5  # typed, like the non-progress path
+    assert "import failed" in result.stderr
+    assert "Traceback" not in (result.stdout + result.stderr)
+    # the count raised before the bar existed: no bar frame at all
+    assert "\r" not in result.stderr
+
+
+def test_import_gmail_progress_abort_finishes_bar_before_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # abort ordering (review MINOR): on a mid-run failure the bar's final
+    # frame + newline must end the bar line BEFORE the failure report, so
+    # the report starts on its own line — a finish in the finally alone
+    # would glue the report onto the un-terminated frame and print a
+    # duplicate frame after it. The report is the LAST stderr line, with no
+    # bar frame glued onto or after it. (The page-fetch failure is a
+    # sentinel RETURN, not an exception: the report is the failure list.)
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient
+    from gmail_labeler.gmail_errors import GmailPermanentError
+
+    fake = FakeGmailClient()
+    fake.fail("list_messages", GmailPermanentError("boom mid-run", status=400))
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    _install_tty(monkeypatch)
+    _install_progress_clock(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 5
+    assert "Traceback" not in (result.stdout + result.stderr)
+    # the bar rendered (the sentinel page fire), then the report ended the
+    # output: the last stderr line is the failure report, on its own line
+    last_line = result.stderr.strip().splitlines()[-1]
+    assert last_line.startswith("  failed <page>")
+    assert "\r" not in last_line  # no frame glued onto or after the report

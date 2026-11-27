@@ -152,22 +152,38 @@ class GybImportError(Exception):
     stats: GybImportStats | None = None
 
 
+def _open_ro(db_path: Path, *, hint: str = "") -> sqlite3.Connection:
+    """Open the backup DB read-only — the ONE shared idiom (review MINOR):
+    a misconfigured open can never mutate someone's only backup, so the
+    ``mode=ro`` URI + the typed unreadable error live here, not in each
+    caller (a later edit to one copy could silently drift to read-write). A
+    missing DB or an unreadable DB is a loud ``GybImportError``, never a
+    silent partial read. ``hint`` is appended to the unreadable message
+    (``read_gyb_index`` adds a -wal note; ``count_gyb_rows`` passes none)."""
+    if not db_path.is_file():
+        # typed like every other unreadable backup (a DIRECTORY named
+        # msg-db.sqlite says 'not a file' honestly; the CLI pre-check stays)
+        raise GybImportError(f"backup database missing or not a file: {db_path}")
+    try:
+        # as_uri(): exact percent-encoding — raw interpolation let a '?' or
+        # '#' in the backup path silently open a DIFFERENT file
+        return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        raise GybImportError(
+            f"database unreadable ({type(e).__name__}){hint}"
+        ) from None
+
+
 def count_gyb_rows(db_path: Path) -> int:
     """The backup's exact message count — the determinate bar's total.
 
-    Read-only (the same ``mode=ro`` URI as ``read_gyb_index``: a misconfigured
-    count can never mutate someone's only backup). This is the bar's OPT-IN
-    count — the CLI calls it only when ``--progress`` is active, so the
-    default path stays byte-identical and makes no extra DB open. A missing
-    or unreadable DB is a typed ``GybImportError`` (the CLI pre-checks
-    existence, so this is the loud answer for a DB that vanished between the
-    pre-check and the count)."""
-    if not db_path.is_file():
-        raise GybImportError(f"backup database missing or not a file: {db_path}")
-    try:
-        con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error as e:
-        raise GybImportError(f"database unreadable ({type(e).__name__})") from None
+    Read-only (``_open_ro``: a misconfigured count can never mutate someone's
+    only backup). This is the bar's OPT-IN count — the CLI calls it only when
+    ``--progress`` is active, so the default path stays byte-identical and
+    makes no extra DB open. A missing or unreadable DB is a typed
+    ``GybImportError`` (the CLI pre-checks existence, so this is the loud
+    answer for a DB that vanished between the pre-check and the count)."""
+    con = _open_ro(db_path)
     try:
         return con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     except sqlite3.Error as e:
@@ -224,26 +240,15 @@ def read_gyb_index(
     a loud abort, not a silent partial read. Labels are returned as a
     SORTED, DEDUPED set (byte-stable records; GYB's own storage carries no
     meaningful label ordering, and SQLite aggregate order is arbitrary)."""
-    if not db_path.is_file():
-        # typed like every other unreadable backup (a DIRECTORY named
-        # msg-db.sqlite says 'not a file' honestly; the CLI pre-check stays)
-        raise GybImportError(f"backup database missing or not a file: {db_path}")
-    try:
-        # as_uri(): exact percent-encoding — raw interpolation let a '?' or
-        # '#' in the backup path silently open a DIFFERENT file (deepseek)
-        con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error as e:
-        # honest observation only: a -wal file can coexist with a fine
-        # read (deepseek retracted the 'live WAL breaks reads' claim — it
-        # was their fixture's missing column); do NOT diagnose with it
-        hint = (
-            " [note: a -wal file exists beside the backup]"
-            if (db_path.parent / (db_path.name + "-wal")).exists()
-            else ""
-        )
-        raise GybImportError(
-            f"database unreadable ({type(e).__name__}){hint}"
-        ) from None
+    # honest observation only: a -wal file can coexist with a fine
+    # read (deepseek retracted the 'live WAL breaks reads' claim — it
+    # was their fixture's missing column); do NOT diagnose with it
+    hint = (
+        " [note: a -wal file exists beside the backup]"
+        if (db_path.parent / (db_path.name + "-wal")).exists()
+        else ""
+    )
+    con = _open_ro(db_path, hint=hint)
     try:
         # ONE read snapshot: counts and stream must see the same database
         # (a mid-run writer commit used to fake a 'corrupt index' abort)

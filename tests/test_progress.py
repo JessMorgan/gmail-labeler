@@ -242,6 +242,57 @@ def test_finish_noop_when_closed() -> None:
     assert len(attempts) == 1
 
 
+def test_finish_newline_epipe_closes_bar() -> None:
+    # the EPIPE can land on the NEWLINE write (the frame got through, the
+    # newline did not): finish() must close the bar, not propagate — the
+    # run keeps its typed outcome (review NIT: the only previously
+    # uncovered branch in the module)
+    attempts: list[str] = []
+
+    def _boom_on_newline(s: str) -> None:
+        attempts.append(s)
+        if s == "\n":
+            raise BrokenPipeError(32, "EPIPE")
+
+    bar, _ = _bar(total=None, write=_boom_on_newline)
+    bar.on_page(
+        scanned=1,
+        written=1,
+        skipped_present=0,
+        skipped_draft_chat=0,
+        retried=0,
+        failed=0,
+    )
+    bar.finish()  # must not raise
+    # on_page frame + finish frame + newline attempt; the newline EPIPE
+    # closed the bar
+    assert len(attempts) == 3
+    assert attempts[-1] == "\n"
+    # a later fire renders nothing (the bar is closed)
+    bar.on_row("written")
+    assert len(attempts) == 3
+
+
+def test_finish_is_idempotent() -> None:
+    # the CLI finishes the bar in the except on an abort AND in the finally:
+    # a second finish() must be a no-op — no duplicate frame, no second
+    # newline (review MINOR: the abort path renders the final frame before
+    # the failure report)
+    bar, lines = _bar(total=None)
+    bar.on_page(
+        scanned=1,
+        written=1,
+        skipped_present=0,
+        skipped_draft_chat=0,
+        retried=0,
+        failed=0,
+    )
+    bar.finish()
+    first = list(lines)
+    bar.finish()  # the finally's call: must add nothing
+    assert lines == first
+
+
 def test_throttle_limits_renders() -> None:
     # the bar renders at most once per throttle seconds per callback fire: a
     # fast run does not rewrite the line on every message

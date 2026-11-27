@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from gmail_labeler.corpus_store import CorpusStore
-from gmail_labeler.gyb_import import import_gyb, read_gyb_index
+from gmail_labeler.gyb_import import (
+    GybProgressSnapshot,
+    import_gyb,
+    read_gyb_index,
+)
 from gmail_labeler.sync_cursor import SIDECAR_CURSOR
 
 
@@ -742,3 +746,173 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---------------------------------------------------------------------------
+# #62 GYB progress seam (the GYB twin of the Gmail import's #61 pins):
+# per-row on_row, per-row on_page with fresh frozen snapshots, the
+# max_messages early-return fire, the max_messages<=0 no-fire boundary,
+# frozen/slots snapshot discipline, and the fail-loud callback posture.
+# ---------------------------------------------------------------------------
+
+
+def test_gyb_on_page_fires_per_row_with_fresh_frozen_snapshots(
+    tmp_path: Path,
+) -> None:
+    # the GYB import is a continuous local stream (no API pagination): each
+    # row IS a page — one snapshot per row, counts monotonic and exact at
+    # each fire, and each fire hands a FRESH value object (no live
+    # reference into the run's accounting: a callback holding an earlier
+    # snapshot must not see later rows' counts — values, not windows)
+    make_gyb(
+        tmp_path,
+        [(f"{n:04x}", f"2026-07-15 10:{n:02d}:00", ["Work"]) for n in range(1, 4)],
+    )
+    snaps: list[GybProgressSnapshot] = []
+    stats = import_gyb(tmp_path, CorpusStore(tmp_path / "corpus"), on_page=snaps.append)
+    assert [s.scanned for s in snaps] == [1, 2, 3]
+    assert [s.written for s in snaps] == [1, 2, 3]
+    # freshness: distinct objects per fire (a shared object would let one
+    # fire's counts mutate into another's)
+    assert len({id(s) for s in snaps}) == 3
+    final = snaps[-1]
+    assert (
+        final.scanned,
+        final.written,
+        final.skipped_present,
+        final.skipped_draft_chat,
+        final.failed_count,
+    ) == (
+        stats.scanned,
+        stats.written,
+        stats.skipped_present,
+        stats.skipped_draft_chat,
+        len(stats.failed),
+    )
+
+
+def test_gyb_on_row_events_match_outcome_classes_exactly(tmp_path: Path) -> None:
+    # outcome vocabulary mirrors the loop's branches (#62, the GYB twin of
+    # #61): 'written', 'present' (skip-present), 'policy_skip' (DRAFT/CHAT
+    # ingest layer), 'failed' (unreadable .eml). One fixture row per class,
+    # asserted EXACTLY (ids + order): a silent class swap must not survive.
+    from datetime import datetime  # UTC is module-level
+
+    from gmail_labeler.corpus_record import CorpusRecord, body_hash
+
+    make_gyb(
+        tmp_path,
+        [
+            ("aaaa", "2026-07-15 10:00:00", ["Work"]),  # written
+            ("bbbb", "2026-07-15 11:00:00", ["Money"]),  # present (seeded)
+            ("cccc", "2026-07-15 12:00:00", ["DRAFT"]),  # policy_skip
+            ("dddd", "2026-07-15 13:00:00", ["Friends"]),  # failed (no .eml)
+        ],
+    )
+    (tmp_path / "2026/7/15/dddd.eml").unlink()  # the read fails: 'failed'
+    store = CorpusStore(tmp_path / "corpus")
+    store.put(
+        CorpusRecord(
+            id="bbbb",
+            date=datetime(2026, 7, 15, 11, 0, tzinfo=UTC),
+            subject="seed",
+            sender="s@x.com",
+            recipients=("me@x.com",),
+            labels=("Money",),
+            body_hash=body_hash("seed body"),
+            source="api",
+            date_provenance="internal_date",
+            thread_id="",
+        ),
+        "seed body",
+    )
+    events: list[tuple[str, str]] = []
+    stats = import_gyb(
+        tmp_path,
+        store,
+        on_row=lambda mid, outcome: events.append((mid, outcome)),
+    )
+    assert events == [
+        ("aaaa", "written"),
+        ("bbbb", "present"),  # has()-pre-check skip
+        ("cccc", "policy_skip"),
+        ("dddd", "failed"),
+    ]
+    assert stats.scanned == 4 and stats.written == 1
+    assert stats.skipped_present == 1 and stats.skipped_draft_chat == 1
+    assert [fid for fid, _ in stats.failed] == ["dddd"]
+
+
+def test_gyb_bound_hit_fires_exactly_one_final_snapshot(tmp_path: Path) -> None:
+    # the bound return is NOT a completed page, but the operator must still
+    # see final counts before the summary (#62, mirroring #61): the bound
+    # row's per-row fire IS the final fire — exactly one snapshot at the
+    # bound, none after (a second fire would double-count under the bar)
+    make_gyb(
+        tmp_path,
+        [(f"{n:04x}", f"2026-07-15 10:{n:02d}:00", ["Work"]) for n in range(1, 6)],
+    )
+    snaps: list[GybProgressSnapshot] = []
+    stats = import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        max_messages=3,
+        on_page=snaps.append,
+    )
+    assert [s.scanned for s in snaps] == [1, 2, 3]  # per row, then the bound
+    assert snaps[-1].written == stats.written == 3
+
+
+def test_gyb_noop_run_fires_nothing(tmp_path: Path) -> None:
+    # max_messages<=0 is an explicit no-op: no row was scanned, no failure
+    # happened — firing a zero snapshot would make the bar render a phantom
+    # completed page (#62 design: the ONE path that stays silent, mirroring
+    # #61)
+    make_gyb(tmp_path, [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+    fires: list[object] = []
+    stats = import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        max_messages=0,
+        on_page=fires.append,
+        on_row=lambda mid, outcome: fires.append((mid, outcome)),
+    )
+    assert fires == []
+    assert stats.scanned == 0
+
+
+def test_gyb_progress_snapshot_is_frozen() -> None:
+    # callbacks cannot mutate the run's accounting (#62): the value object
+    # refuses assignment, so a renderer bug corrupts its own printout only
+    import dataclasses
+
+    from gmail_labeler.gyb_import import GybProgressSnapshot
+
+    snap = GybProgressSnapshot(
+        scanned=1,
+        written=1,
+        skipped_present=0,
+        skipped_draft_chat=0,
+        failed_count=0,
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snap.scanned = 99  # type: ignore[misc]
+    # slots=True is part of the contract too (removing it is otherwise
+    # suite-green): no per-instance attribute dict
+    assert hasattr(GybProgressSnapshot, "__slots__")
+    assert not hasattr(snap, "__dict__")
+
+
+def test_gyb_raising_progress_callback_propagates(tmp_path: Path) -> None:
+    # fail-loud posture, pinned (#62, mirroring #61): the engine does NOT
+    # catch callback exceptions. A broken progress renderer is a defect to
+    # surface — and resume is structural (the id-set cursor), so the stopped
+    # run is simply re-run. Wrapping either call in try/except would
+    # silently swallow operator blindness.
+    make_gyb(tmp_path, [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+
+    def _boom_page(snap: object) -> None:
+        raise RuntimeError("renderer exploded")
+
+    with pytest.raises(RuntimeError, match="renderer exploded"):
+        import_gyb(tmp_path, CorpusStore(tmp_path / "corpus"), on_page=_boom_page)

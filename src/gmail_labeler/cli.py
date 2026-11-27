@@ -445,7 +445,8 @@ def dataset_import_gmail(
     # guarded raw stderr channel: the first BrokenPipeError closes it
     # permanently (the #61 guard semantics) and the run keeps its typed
     # outcome. Silent downgrade (no bar, no error) when stderr is not a TTY
-    # or verbose is active; --json is vacuous (this command has no --json).
+    # or verbose is active; the --json downgrade is vacuous (neither command
+    # has a --json flag).
     bar: ImportProgress | None = None
     if progress and verbose == 0 and sys.stderr.isatty():
         bar = ImportProgress(
@@ -491,15 +492,24 @@ def dataset_import_gmail(
             on_message=on_message,
         )
     except GmailAuthError as e:  # revoked token mid-run: the fix is human
+        # finish the bar BEFORE the failure report: the final frame + newline
+        # ends the bar line, so the report starts on its own line (a finish
+        # in the finally alone would glue the report onto the un-terminated
+        # frame and print a duplicate frame after it — review MINOR)
+        if bar is not None:
+            bar.finish()
         typer.echo(f"auth: {e}", err=True)
         raise typer.Exit(code=_AUTH_ERROR_EXIT) from None
     except (GmailError, CorpusError) as e:
+        if bar is not None:
+            bar.finish()
         typer.echo(f"import failed: {e}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     finally:
         # the final frame + newline, so the bar line does not collide with
         # the following stderr report; a no-op if the channel is already
-        # closed (a dead pipe) or the bar was never created
+        # closed (a dead pipe), the bar was never created, or the except
+        # already finished it (finish is idempotent)
         if bar is not None:
             bar.finish()
     stats.retried += bootstrap.retried  # settings blips count too
@@ -598,40 +608,44 @@ def dataset_import_gyb(
     # makes no extra DB open. The bar's write is a guarded raw stderr
     # channel: the first BrokenPipeError closes it permanently (the #61
     # guard semantics) and the run keeps its typed outcome. Silent downgrade
-    # (no bar, no error) when stderr is not a TTY; --json is vacuous (this
-    # command has no --json).
+    # (no bar, no error) when stderr is not a TTY; the --json downgrade is
+    # vacuous (neither command has a --json flag).
     bar: ImportProgress | None = None
     on_page: Callable[[GybProgressSnapshot], None] | None = None
     on_row: Callable[[str, GybRowOutcome], None] | None = None
-    if progress and sys.stderr.isatty():
-        total = count_gyb_rows(root / DB_FILENAME)
-        bar = ImportProgress(
-            write=make_guarded_raw_stderr(),
-            total=total,  # determinate: the exact row count
-            label="import-gyb",
-        )
-
-        def _bar_page(snap: GybProgressSnapshot) -> None:
-            # unpack the frozen snapshot into the bar's keyword counters;
-            # retried is 0 (the GYB import reads local files, there is no
-            # retry loop to count)
-            bar.on_page(
-                scanned=snap.scanned,
-                written=snap.written,
-                skipped_present=snap.skipped_present,
-                skipped_draft_chat=snap.skipped_draft_chat,
-                retried=0,
-                failed=snap.failed_count,
+    try:
+        # the count lives INSIDE the try (review MAJOR): a corrupt /
+        # vanished msg-db.sqlite is a GybImportError like the import's own
+        # read failure — the typed exit-5 handler below, never an unhandled
+        # traceback
+        if progress and sys.stderr.isatty():
+            total = count_gyb_rows(root / DB_FILENAME)
+            bar = ImportProgress(
+                write=make_guarded_raw_stderr(),
+                total=total,  # determinate: the exact row count
+                label="import-gyb",
             )
 
-        def _bar_row(message_id: str, outcome: GybRowOutcome) -> None:
-            # the id rides the callback's separate argument and never reaches
-            # the bar (invariant #5)
-            bar.on_row(outcome)
+            def _bar_page(snap: GybProgressSnapshot) -> None:
+                # unpack the frozen snapshot into the bar's keyword counters;
+                # retried is 0 (the GYB import reads local files, there is
+                # no retry loop to count)
+                bar.on_page(
+                    scanned=snap.scanned,
+                    written=snap.written,
+                    skipped_present=snap.skipped_present,
+                    skipped_draft_chat=snap.skipped_draft_chat,
+                    retried=0,
+                    failed=snap.failed_count,
+                )
 
-        on_page = _bar_page
-        on_row = _bar_row
-    try:
+            def _bar_row(message_id: str, outcome: GybRowOutcome) -> None:
+                # the id rides the callback's separate argument and never
+                # reaches the bar (invariant #5)
+                bar.on_row(outcome)
+
+            on_page = _bar_page
+            on_row = _bar_row
         stats = import_gyb(
             root,
             store,
@@ -643,11 +657,18 @@ def dataset_import_gyb(
             on_row=on_row,
         )
     except (CorpusError, GybImportError) as e:
-        # GybImportError: corrupt DB, foreign schema, locked file, index
-        # gap, escaping filename, date drift — a loud whole-run stop,
-        # never a silent partial import. Anything else (plain ValueError
-        # etc.) is a REAL defect and must surface as one, not be laundered
-        # into an operator message.
+        # GybImportError: corrupt DB (the opt-in count included), foreign
+        # schema, locked file, index gap, escaping filename, date drift — a
+        # loud whole-run stop, never a silent partial import. Anything else
+        # (plain ValueError etc.) is a REAL defect and must surface as one,
+        # not be laundered into an operator message.
+        # finish the bar BEFORE the failure report: the final frame +
+        # newline ends the bar line, so the report starts on its own line
+        # (a finish in the finally alone would glue the report onto the
+        # un-terminated frame and print a duplicate frame after it — review
+        # MINOR); a no-op when the count failed before the bar existed
+        if bar is not None:
+            bar.finish()
         partial = getattr(e, "stats", None)
         state = (
             # the rejection count rides the aborted-run echo too (ticket
@@ -664,7 +685,8 @@ def dataset_import_gyb(
     finally:
         # the final frame + newline, so the bar line does not collide with
         # the following stderr report; a no-op if the channel is already
-        # closed (a dead pipe) or the bar was never created
+        # closed (a dead pipe), the bar was never created, or the except
+        # already finished it (finish is idempotent)
         if bar is not None:
             bar.finish()
     typer.echo(

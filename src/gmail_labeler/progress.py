@@ -14,11 +14,24 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from typing import Literal
+
+# Per-row outcome vocabulary (shared): the bar speaks ONE vocabulary across
+# both ingest layers — the Gmail import's ImportOutcome and the GYB import's
+# GybRowOutcome are the same four values, so a typo in a callback becomes a
+# type error instead of a silently skewed counter (review NIT).
+RowOutcome = Literal["written", "present", "failed", "policy_skip"]
 
 # Spinner frames (braille) for the indeterminate bar (no total).
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 # Fixed bar width: a determinate bar renders a 20-cell track.
 _BAR_WIDTH = 20
+
+
+def _default_now() -> float:
+    # module-level indirection so a test can stand in the throttle clock
+    # without monkeypatching stdlib time.monotonic process-wide (review NIT)
+    return time.monotonic()
 
 
 class ImportProgress:
@@ -49,11 +62,12 @@ class ImportProgress:
         throttle: float = 0.1,
     ) -> None:
         self._write = write
-        self._now = now or time.monotonic
+        self._now = now or _default_now
         self._total = total
         self._label = label
         self._throttle = throttle
         self._closed = False
+        self._finished = False
         self._last = -1.0
         self._frame = 0
         # counters: authoritative from snapshots (on_page), live-incremented
@@ -91,7 +105,7 @@ class ImportProgress:
         self._failed = failed
         self._maybe_refresh()
 
-    def on_row(self, outcome: str) -> None:
+    def on_row(self, outcome: RowOutcome) -> None:
         """Live per-row increment. The message id rides the callback's
         separate argument and never reaches the bar (invariant #5)."""
         self._scanned += 1
@@ -153,7 +167,12 @@ class ImportProgress:
         with the following stderr report (the failure list). The stdout
         summary is a separate stream and is untouched. If the channel is
         already closed (a dead pipe), this is a no-op — the run keeps its
-        typed outcome."""
+        typed outcome. Idempotent (review MINOR): the CLI finishes the bar
+        inside the except on an abort AND in the finally — a second call
+        must not re-render a duplicate frame after the failure report."""
+        if self._finished:
+            return
+        self._finished = True
         self._render()
         if not self._closed:
             try:

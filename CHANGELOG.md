@@ -17,6 +17,32 @@ does not ship releases yet.
   failure list), ids print lowercased (store-key form) and a dead stderr
   pipe costs only the echoes, never the run or its typed exit — and
   #62's progress bar is specified to consume the same seam (ticket #61).
+- `dataset import-gmail --progress` and `dataset import-gyb --progress`:
+  an opt-in live progress bar on STDERR — the Progress Seam's rendering
+  consumer (GLOSSARY: Progress Bar). A single carriage-return-overwritten
+  line with a 100 ms throttle; `finish()` renders the final frame + a
+  newline so the bar line does not collide with the following stderr
+  report. Opt-in, CLI-only (no config key); silent downgrade (no bar, no
+  error) when stderr is not a TTY, and (gmail only) when `-v`/`-vv` is
+  active (the explicit lines win — a bar under a `-v` run would
+  double-print the same counters); `--json` is vacuous (neither command
+  has it). stdout and exit codes are unchanged at every level.
+  Free-axis decisions: (a) the bar is hand-rolled over a NEW guarded raw
+  stderr writer (no newline, close-on-first-`BrokenPipeError` — the #61
+  guard semantics) rather than `rich`'s `Console`, which would bypass the
+  shared guard the contract requires (`rich` stays an available-but-unused
+  dependency); (b) the Gmail bar is honestly *indeterminate* (a spinner +
+  the running counters) — the frozen #61 seam carries no total and
+  `MessagePage` parses no `resultSizeEstimate`, so a determinate Gmail bar
+  would fake determinism; (c) the GYB bar is *determinate* (a track + a
+  percentage) — the total is the exact row count via the new read-only
+  `count_gyb_rows` (a `COUNT(*)` the CLI calls only when the bar is
+  active, so the default path stays byte-identical and makes no extra DB
+  open); (d) the GYB engine gains `on_page`/`on_row` callbacks (a frozen
+  `GybProgressSnapshot`, ints-only, fresh per fire, no bodies/subjects —
+  the message id rides `on_row`'s separate argument, never the snapshot)
+  mirroring #61's discipline, and callbacks must not raise (the engine
+  deliberately does not catch them — fail-loud, mirroring #61).
 - Date Provenance on the record contract (`CorpusRecord.date_provenance`):
   Gmail Import stamps server `internalDate` vs MIME `Date`-header fallback
   distinctly, GYB Import stamps its own source; pre-existing lines lacking

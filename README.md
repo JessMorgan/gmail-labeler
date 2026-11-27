@@ -122,7 +122,12 @@ Every command takes `--config PATH`. `dataset import-gmail` takes `--query`
 runs), and `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
 completed page, `-vv` adds per-message outcome lines; a final line is also
 printed when the loop returns early — max-messages bound or page-fetch
-failure — while an exception abort prints nothing extra). stdout and exit
+failure — while an exception abort prints nothing extra). `--progress`
+ (opt-in, CLI-only) renders a live progress bar on STDERR — a single
+ carriage-return-overwritten line with a spinner and the running counters
+ (honestly indeterminate: the seam carries no total, so no percentage);
+ silent downgrade (no bar, no error) when stderr is not a TTY or `-v`/`-vv`
+ is active (the explicit lines win). stdout and exit
 codes are unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines and this import's own failure list — a dead stderr
 pipe costs the echoes, never the run or its typed exit, and failure-list
@@ -159,7 +164,11 @@ seed is available); import never advances an existing cursor, and
 `dataset import-gyb` never writes one. `dataset import-gyb` takes
 `--path`, `--max-messages`, and
 `--system-labels` (comma-separated extras — the delimiter is a comma, so
-label names containing commas cannot be expressed via the flag); it does
+label names containing commas cannot be expressed via the flag); `--progress`
+ (opt-in, CLI-only) renders a live progress bar on STDERR — a single
+ carriage-return-overwritten line with a determinate track and a
+ percentage (the total is the exact row count); silent downgrade (no bar,
+ no error) when stderr is not a TTY. It does
 not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail

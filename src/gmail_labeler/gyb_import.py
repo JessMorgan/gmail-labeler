@@ -42,6 +42,13 @@ after GYB has finished, or GYB's own writes will hit 'database is locked'
 
 Resume is structural (store id-set skip-present), crash-retry harmless,
 and a corrupt index STOPS the run — identical posture to the Gmail import.
+
+Progress (#62): like the Gmail engine this one computes counts and hands
+frozen snapshots to optional callbacks (on_page/on_row, GLOSSARY: Progress
+Seam); ALL rendering is the CLI adapter's duty (CODING-STANDARDS: pure
+counts out, adapters print). The snapshot's ``total`` is the exact index
+count of the run's own read transaction — the one determinate total in the
+acquisition pair.
 """
 
 from __future__ import annotations
@@ -49,10 +56,11 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Literal
 
 from .corpus_record import CorpusRecord, body_hash
 from .corpus_store import CorpusError, CorpusStore
@@ -105,6 +113,45 @@ class GybImportStats:
     @property
     def failed_ids(self) -> list[str]:
         return [i for i, _ in self.failed]
+
+
+# GYB row verdicts — the SAME four tokens as gmail_import.ImportOutcome: one
+# verdict vocabulary, two engines (ticket #32's "two ingest layers, one
+# policy" posture). The alias is duplicated rather than imported so the
+# offline GYB path never pulls the API-client import stack; equality is
+# pinned by test_gyb_row_outcome_vocabulary_matches_import_outcome, so the
+# duplication cannot drift.
+GybRowOutcome = Literal["written", "present", "policy_skip", "failed"]
+
+# on_page cadence: mirrors the Gmail import's 500-stub API pages
+# (gmail_client maxResults=500) so both twins' coarse fires cover roughly
+# the same amount of work. Tests shrink it via monkeypatch, not a parameter:
+# the cadence is the engine's own rhythm, not caller policy.
+GYB_PROGRESS_PAGE = 500
+
+
+@dataclass(frozen=True, slots=True)
+class GybProgressSnapshot:
+    """Immutable count view handed to the #62 GYB progress callbacks — the
+    twin of gmail_import.ProgressSnapshot under the same discipline: frozen,
+    slots, ints-only, constructed fresh at every fire (a callback can
+    neither mutate the run's accounting nor hold a live reference into it).
+    Counts ONLY — message ids ride on_row, never here — and both are
+    metadata, never content (invariant #5), so the engine stays I/O-free.
+
+    ``total`` is the EXACT message count of the backup's read snapshot:
+    COUNT(*) taken inside the same read transaction, pinned equal to the
+    joined set by the index-integrity check. It is the one honest
+    determinate total in the acquisition pair — the reason the GYB bar may
+    show a percentage while the Gmail bar must not (resultSizeEstimate is a
+    documented rough estimate and never crosses any seam)."""
+
+    scanned: int
+    written: int
+    skipped_present: int
+    skipped_draft_chat: int
+    failed_count: int
+    total: int
 
 
 class GybImportError(Exception):
@@ -164,7 +211,10 @@ def _keep_label(name: str, system_labels_extra: frozenset[str]) -> bool:
 
 
 def read_gyb_index(
-    db_path: Path, *, system_labels_extra: frozenset[str] = frozenset()
+    db_path: Path,
+    *,
+    system_labels_extra: frozenset[str] = frozenset(),
+    on_total: Callable[[int], None] | None = None,
 ) -> Iterator[GybRow]:
     """Stream the backup index ordered by the RAW stamp (on non-UTC backup
     machines that ordering is the machine's local clock, and rows can
@@ -173,7 +223,13 @@ def read_gyb_index(
     opened read-only; a malformed schema is
     a loud abort, not a silent partial read. Labels are returned as a
     SORTED, DEDUPED set (byte-stable records; GYB's own storage carries no
-    meaningful label ordering, and SQLite aggregate order is arbitrary)."""
+    meaningful label ordering, and SQLite aggregate order is arbitrary).
+
+    ``on_total`` (#62, opt-in) fires EXACTLY ONCE, after the integrity
+    checks and before the first row yields, with the exact COUNT(*) taken
+    inside the same read transaction — the seam's one determinate total.
+    An unreadable or corrupt index raises before it fires: a renderer never
+    gets a total it cannot trust."""
     if not db_path.is_file():
         # typed like every other unreadable backup (a DIRECTORY named
         # msg-db.sqlite says 'not a file' honestly; the CLI pre-check stays)
@@ -224,6 +280,11 @@ def read_gyb_index(
                 f"uids/messages gap: {total - joined} of {total} messages"
                 " have no uid row (corrupt backup index)"
             )
+        if on_total is not None:
+            # after BOTH integrity checks, before the first yield: the
+            # number is exact for THIS read transaction or the run never
+            # renders a total (#62)
+            on_total(total)
         cur = con.execute(_QUERY, (_LABEL_SEP,))
         for uid, fname, idate, labels_raw in cur:
             if not isinstance(uid, str) or not isinstance(fname, str):
@@ -286,15 +347,65 @@ def import_gyb(
     *,
     max_messages: int | None = None,
     system_labels_extra: frozenset[str] = frozenset(),
+    on_page: Callable[[GybProgressSnapshot], None] | None = None,
+    on_row: Callable[[str, GybRowOutcome], None] | None = None,
 ) -> GybImportStats:
-    """Import the backup into the corpus store. Returns counts + failures."""
+    """Import the backup into the corpus store. Returns counts + failures.
+
+    Progress callbacks (#62, opt-in; the twin of #61's Gmail seam):
+    ``on_page`` receives a fresh GybProgressSnapshot every
+    GYB_PROGRESS_PAGE scanned rows AND on every early-return path
+    (max_messages bound hit; the generator exhausting normally), EXCEPT the
+    ``max_messages <= 0`` no-op, which fires nothing. An aborted run (a
+    raised GybImportError/CorpusError) fires nothing — the CLI's abort echo
+    carries the durable counts instead, so a renderer never sees a total it
+    cannot trust. ``on_row`` receives (normalized id, verdict) per scanned
+    row once the verdict is decided, from the GybRowOutcome vocabulary
+    mirroring the loop's branches: 'written', 'present' (skip-present, both
+    the has()-pre-check and a concurrent put=False), 'policy_skip'
+    (DRAFT/CHAT ingest layer), 'failed'. The snapshot's ``total`` is the
+    exact index count read inside the same transaction — the seam's one
+    determinate total.
+
+    Callbacks MUST NOT RAISE — the engine deliberately does NOT catch their
+    exceptions (fail-loud, same posture as #61): a broken progress renderer
+    is a defect to surface, and resume is structural (the id-set cursor) so
+    a stopped run is simply re-run. Satisfying that contract is the
+    CALLER's duty: the CLI bar closes its stderr rendering permanently on
+    the first BrokenPipeError so its renderers never raise."""
     stats = GybImportStats()
     if max_messages is not None and max_messages <= 0:
         return stats  # explicit no-op, same boundary as the Gmail import
     db_path = gyb_root / DB_FILENAME
     root_resolved = gyb_root.resolve()
+    # The exact total is captured once, inside read_gyb_index's read
+    # transaction, and rides EVERY snapshot — never re-read, never estimated.
+    total_rows = 0
+
+    def _capture_total(n: int) -> None:
+        nonlocal total_rows
+        total_rows = n
+
+    def _fire_page() -> None:
+        # fresh value object per fire — no mutable-state leak to callbacks
+        if on_page is not None:
+            on_page(
+                GybProgressSnapshot(
+                    scanned=stats.scanned,
+                    written=stats.written,
+                    skipped_present=stats.skipped_present,
+                    skipped_draft_chat=stats.skipped_draft_chat,
+                    failed_count=len(stats.failed),
+                    total=total_rows,
+                )
+            )
+
     try:
-        for row in read_gyb_index(db_path, system_labels_extra=system_labels_extra):
+        for row in read_gyb_index(
+            db_path,
+            system_labels_extra=system_labels_extra,
+            on_total=_capture_total if on_page is not None else None,
+        ):
             stats.scanned += 1
             mid = row.id.lower()  # ids normalize to lowercase (import-gmail too)
             if store.has(mid):
@@ -302,6 +413,7 @@ def import_gyb(
                 # run answers from the id-set before any policy or path
                 # question is asked — pinned by two precedence tests
                 stats.skipped_present += 1
+                outcome: GybRowOutcome = "present"
             else:
                 # containment guard BEFORE the policy branch (ticket #32
                 # reviews): fail-closed for DB-sourced paths is
@@ -328,6 +440,7 @@ def import_gyb(
                     # .eml is NEVER read — counted, never stored, never a
                     # failure (a decision, not a defect)
                     stats.skipped_draft_chat += 1
+                    outcome = "policy_skip"
                 else:
                     try:
                         data = eml.read_bytes()
@@ -335,6 +448,7 @@ def import_gyb(
                         stats.failed.append(
                             (mid, f"eml unreadable ({type(e).__name__})")
                         )
+                        outcome = "failed"
                     else:
                         parsed = parse_mime(data)  # never raises; one parser
                         try:
@@ -355,6 +469,7 @@ def import_gyb(
                             )
                         except ValueError as e:
                             stats.failed.append((mid, f"record shape: {e}"))
+                            outcome = "failed"
                         else:
                             # CorpusError (corrupt index etc.) PROPAGATES
                             # and stops the run.
@@ -370,15 +485,27 @@ def import_gyb(
                                     stats.date_corrected += 1
                                 if row.date_conflict:
                                     stats.date_conflict += 1
+                                outcome = "written"
                             else:
                                 stats.skipped_present += 1
+                                outcome = "present"
+            # per-row event AFTER the verdict is decided (#62); the id is
+            # normalized like the store key so a bar tick and the corpus
+            # index always agree (uppercase DB ids would otherwise render
+            # two spellings of one message); metadata, never content
+            # (invariant #5)
+            if on_row is not None:
+                on_row(mid, outcome)
             if max_messages is not None and stats.scanned >= max_messages:
                 # ONE bottom-of-loop bound covers EVERY path — present,
                 # rejected, failed, written (export.py's shape; the old
                 # per-path checks missed the two failure paths and let an
                 # all-failing prefix scan past the bound — deepseek engine
                 # pass lineage: skipped rows once bypassed it too)
+                _fire_page()  # bound return still reports final counts (#62)
                 return stats
+            if stats.scanned % GYB_PROGRESS_PAGE == 0:
+                _fire_page()  # cadence: one snapshot per page of work (#62)
     except CorpusError as e:
         # store-side abort: re-surface as the typed gyb exit-5 class with
         # counts attached, so both abort paths print alike (deepseek NIT);
@@ -390,4 +517,5 @@ def import_gyb(
         if e.stats is None:
             e.stats = stats  # partial state becomes visible to the CLI
         raise
+    _fire_page()  # normal completion: final counts before the summary (#62)
     return stats

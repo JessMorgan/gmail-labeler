@@ -27,9 +27,8 @@ from rich.progress import BarColumn, Progress, TextColumn
 
 # Refresh throttle — the bar paints at most ~this often (the render is what
 # costs); updates between paints only touch the task state, so the bar stays
-# smooth without paying a repaint per row. 0.1 s ≈ 10 paints/s, below the
-# 12.5/s auto-refresh cadence this class configures (itself inert — the bar
-# refreshes only when the adapter asks, never on a thread).
+# smooth without paying a repaint per row. 0.1 s ≈ 10 paints/s; the render
+# happens only when update() asks — never on a thread.
 _REFRESH_THROTTLE_S = 0.1
 
 

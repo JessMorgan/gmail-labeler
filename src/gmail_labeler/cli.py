@@ -226,9 +226,10 @@ def _make_progress_bar(
     is the one today — explicit progress lines win and keep rendering;
     a future --json output path suppresses by passing suppress=True, and
     the policy lives in this one gate so every command gets the same
-    contract); or when the stderr channel is not a TTY (the same rich
-    terminal detection the bar renders with, so the two checks always
-    agree). Never warns, never errors — rendering is opt-in and decorative.
+    contract); or when the stderr channel is not a terminal channel
+    (the same rich terminal detection the bar renders with, so the two
+    checks always agree). Never warns, never errors — rendering is
+    opt-in and decorative.
     """
     if not progress or suppress:
         return None
@@ -422,7 +423,7 @@ def dataset_import_gmail(
     # this adapter owns ALL rendering. The bar never fakes determinism —
     # the Gmail seam carries counts only (no honest estimate), so the bar
     # renders indeterminate for this command; _make_progress_bar supplies
-    # the suppression policy (not a TTY, -v/-vv active, --json).
+    # the suppression policy (non-terminal channel, -v/-vv active, --json).
     bar = _make_progress_bar(
         progress=progress, suppress=verbose >= 1, title="import-gmail"
     )
@@ -492,7 +493,12 @@ def dataset_import_gmail(
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     finally:
         if bar is not None:
-            bar.close()  # transient: gone before the post-run summary
+            # transient: gone before the post-run summary. A raise out of
+            # close() here (an exotic stderr fault — never BrokenPipeError,
+            # which is swallowed by design) would mask the in-flight typed
+            # exception: deliberate fail-loud posture, documented here so
+            # the consequence is visible, not silent surprise.
+            bar.close()
     stats.retried += bootstrap.retried  # settings blips count too
     typer.echo(
         f"import-gmail: scanned={stats.scanned} written={stats.written} "
@@ -655,7 +661,12 @@ def dataset_import_gyb(
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     finally:
         if bar is not None:
-            bar.close()  # transient: gone before the post-run summary
+            # transient: gone before the post-run summary. A raise out of
+            # close() here (an exotic stderr fault — never BrokenPipeError,
+            # which is swallowed by design) would mask the in-flight typed
+            # exception: deliberate fail-loud posture, documented here so
+            # the consequence is visible, not silent surprise.
+            bar.close()
     typer.echo(
         f"import-gyb: scanned={stats.scanned} written={stats.written} "
         f"skipped_present={stats.skipped_present} "

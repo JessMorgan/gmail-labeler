@@ -457,7 +457,7 @@ def dataset_import_gmail(
         on_message = None
     # start INSIDE the inner try: a non-EPIPE start failure (ENOSPC-class,
     # which _guarded deliberately lets through) still reaches close() in
-    # the finally — the reviewer's raising-start probe is the mutation pin
+    # the finally (pinned by test_import_gmail_start_failure_still_reaches_close)
     try:
         try:
             if bar is not None:
@@ -605,7 +605,8 @@ def dataset_import_gyb(
     # start INSIDE the inner try: a non-EPIPE failure inside start()
     # (ENOSPC-class, which _guarded deliberately lets through) still
     # reaches close() in the finally, never stranding a half-open Live
-    # display with the cursor hidden (the raising-start probe is the pin)
+    # display with the cursor hidden (pinned by
+    # test_import_gyb_start_failure_still_reaches_close)
     try:
         try:
             if bar is not None:

@@ -3880,3 +3880,63 @@ def test_import_gyb_bar_wiring_determinate(
     assert snaps[0][1].scanned == 0 and snaps[0][1].total == 1  # leading
     assert snaps[1][1].scanned == 1 and snaps[1][1].total == 1  # completion
     assert snaps[1][1].written == 1
+
+
+def test_import_gmail_start_failure_still_reaches_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the nesting pin the round-2 comment promised (mutation-proof): a
+    # start() dying on a non-EPIPE write error (ENOSPC — the class
+    # _guarded deliberately lets through) must still reach close() in the
+    # inner finally, never stranding a cursor-hidden Live; the error itself
+    # propagates fail-loud (exit 1, un-typed: a full disk is a defect)
+    import gmail_labeler.cli as cli
+    import gmail_labeler.progress_bar as pb
+
+    class _BoomBar(_SpyBar):
+        def start(self) -> None:
+            self.calls.append("start")
+            raise OSError(28, "ENOSPC")
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    spy = _BoomBar()
+    monkeypatch.setattr(pb, "make_import_bar", lambda **kw: spy)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 1
+    assert spy.calls == ["start", "close"]
+
+
+def test_import_gyb_start_failure_still_reaches_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the gyb twin of the nesting pin (same inner-try/finally shape)
+    import gmail_labeler.progress_bar as pb
+
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+
+    class _BoomBar(_SpyBar):
+        def start(self) -> None:
+            self.calls.append("start")
+            raise OSError(28, "ENOSPC")
+
+    spy = _BoomBar()
+    monkeypatch.setattr(pb, "make_import_bar", lambda **kw: spy)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 1
+    assert spy.calls == ["start", "close"]

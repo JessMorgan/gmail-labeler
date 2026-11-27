@@ -353,13 +353,16 @@ def import_gyb(
     """Import the backup into the corpus store. Returns counts + failures.
 
     Progress callbacks (#62, opt-in; the twin of #61's Gmail seam):
-    ``on_page`` receives a fresh GybProgressSnapshot every
+    ``on_page`` receives a fresh GybProgressSnapshot ONCE BEFORE the first
+    row (the leading fire, carrying the exact total so even a short run is
+    determinate from row zero), then every
     GYB_PROGRESS_PAGE scanned rows AND on every early-return path
     (max_messages bound hit; the generator exhausting normally), EXCEPT the
     ``max_messages <= 0`` no-op, which fires nothing. An aborted run (a
-    raised GybImportError/CorpusError) fires nothing — the CLI's abort echo
-    carries the durable counts instead, so a renderer never sees a total it
-    cannot trust. ``on_row`` receives (normalized id, verdict) per scanned
+    raised GybImportError/CorpusError) fires nothing beyond the leading
+    snapshot — the CLI's abort echo
+    carries the durable counts, so a renderer never sees a completion that
+    never happened. ``on_row`` receives (normalized id, verdict) per scanned
     row once the verdict is decided, from the GybRowOutcome vocabulary
     mirroring the loop's branches: 'written', 'present' (skip-present, both
     the has()-pre-check and a concurrent put=False), 'policy_skip'
@@ -382,10 +385,6 @@ def import_gyb(
     # transaction, and rides EVERY snapshot — never re-read, never estimated.
     total_rows = 0
 
-    def _capture_total(n: int) -> None:
-        nonlocal total_rows
-        total_rows = n
-
     def _fire_page() -> None:
         # fresh value object per fire — no mutable-state leak to callbacks
         if on_page is not None:
@@ -399,6 +398,15 @@ def import_gyb(
                     total=total_rows,
                 )
             )
+
+    def _capture_total(n: int) -> None:
+        nonlocal total_rows
+        total_rows = n
+        # LEADING snapshot: the total is exact the moment the integrity
+        # checks pass, so a short run (under one cadence page) still shows
+        # its percentage from row zero — 'determinate' means from the
+        # start, not from the first 500-row fire (#62 review)
+        _fire_page()
 
     try:
         for row in read_gyb_index(

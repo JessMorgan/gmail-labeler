@@ -809,9 +809,20 @@ def test_on_page_cadence_fires_per_page_and_once_on_completion(
     )
     snaps: list[GybProgressSnapshot] = []
     import_gyb(tmp_path, _store(tmp_path), on_page=snaps.append)
-    assert [s.scanned for s in snaps] == [2, 4, 5]  # cadence + completion
-    assert [s.total for s in snaps] == [5, 5, 5]  # exact, every fire
+    # LEADING fire (total known before row one) + cadence + completion
+    assert [s.scanned for s in snaps] == [0, 2, 4, 5]
+    assert [s.total for s in snaps] == [5, 5, 5, 5]  # exact, every fire
     assert snaps[-1].written == 5 and snaps[-1].failed_count == 0
+
+
+def test_leading_snapshot_makes_a_short_run_determinate(tmp_path: Path) -> None:
+    # the #62 review MINOR, pinned: a run SHORTER than one cadence page
+    # still gets the exact total on its very first snapshot — 'determinate'
+    # from row zero, not from the first 500-row fire
+    make_gyb(tmp_path, [("aaaa", "2026-07-15 10:00:00", ["INBOX"])])
+    snaps: list[GybProgressSnapshot] = []
+    import_gyb(tmp_path, _store(tmp_path), on_page=snaps.append)
+    assert snaps[0].scanned == 0 and snaps[0].total == 1
 
 
 def test_on_page_bound_return_fires_final_snapshot(
@@ -829,7 +840,8 @@ def test_on_page_bound_return_fires_final_snapshot(
     snaps: list[GybProgressSnapshot] = []
     stats = import_gyb(tmp_path, _store(tmp_path), max_messages=3, on_page=snaps.append)
     assert stats.scanned == 3
-    assert len(snaps) == 1 and snaps[0].scanned == 3 and snaps[0].total == 5
+    assert [s.scanned for s in snaps] == [0, 3]  # leading + bound return
+    assert all(s.total == 5 for s in snaps)  # the FULL exact total, both fires
 
 
 def test_on_page_noop_max_messages_fires_nothing(tmp_path: Path) -> None:
@@ -847,17 +859,17 @@ def test_on_page_noop_max_messages_fires_nothing(tmp_path: Path) -> None:
 
 
 def test_empty_backup_fires_one_final_snapshot(tmp_path: Path) -> None:
-    # zero-row backup: the completion fire still lands, total exact at 0
+    # zero-row backup: leading AND completion fires land, total exact at 0
     make_gyb(tmp_path, [])
     snaps: list[GybProgressSnapshot] = []
     import_gyb(tmp_path, _store(tmp_path), on_page=snaps.append)
-    assert len(snaps) == 1 and snaps[0].scanned == 0 and snaps[0].total == 0
+    assert [(s.scanned, s.total) for s in snaps] == [(0, 0), (0, 0)]
 
 
-def test_aborted_run_fires_no_page(tmp_path: Path) -> None:
-    # an escaping filename aborts the whole run: no snapshot for an abort —
-    # the CLI's abort echo carries the durable counts instead, so a
-    # renderer never renders a completion that never happened
+def test_aborted_run_fires_only_the_leading_snapshot(tmp_path: Path) -> None:
+    # an escaping filename aborts the whole run: the ONLY snapshot is the
+    # leading one (truthful: scanned=0, integrity-verified total) — no
+    # completion fire, the CLI's abort echo carries the durable counts
     gyb = tmp_path / "gyb"
     (gyb / "2026/7/15").mkdir(parents=True)
     (tmp_path / "secret.eml").write_bytes(b"Subject: s\r\n\r\nx")
@@ -876,7 +888,7 @@ def test_aborted_run_fires_no_page(tmp_path: Path) -> None:
     snaps: list[GybProgressSnapshot] = []
     with pytest.raises(GybImportError, match="escapes"):
         import_gyb(gyb, _store(tmp_path), on_page=snaps.append)
-    assert snaps == []
+    assert [(s.scanned, s.total) for s in snaps] == [(0, 1)]  # leading only
 
 
 def test_gyb_progress_snapshot_is_frozen_slots_ints_only() -> None:

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         ImportOutcome,
         ProgressSnapshot,
     )
+    from .gyb_import import GybRowOutcome
     from .label_sync import FullResyncStats, SyncStats
 
 app = typer.Typer(
@@ -451,9 +452,11 @@ def dataset_import_gmail(
         on_message = _bar_beat
     else:
         on_message = None
-    if bar is not None:
-        bar.start()
+    # start INSIDE the try/finally (the gyb twin's NIT fix, mirrored):
+    # a non-EPIPE start failure still reaches close()
     try:
+        if bar is not None:
+            bar.start()
         try:
             write_filters_snapshot(store, filters)
             write_labels_snapshot(store, id_to_name)
@@ -584,17 +587,21 @@ def dataset_import_gyb(
         json_output=False,
         determinate=True,
     )
-    on_row: Callable[[str, str], None] | None = None
+    on_row: Callable[[str, GybRowOutcome], None] | None = None
     if bar is not None:
 
-        def _bar_row(_message_id: str, _outcome: str) -> None:
+        def _bar_row(_message_id: str, _outcome: GybRowOutcome) -> None:
             # the row event advances ONLY the scanned tick: written/present/
             # draft_chat/failed wait for the authoritative page snapshot
             bar.tick()
 
         on_row = _bar_row
-        bar.start()
+    # start INSIDE the try/finally: a non-EPIPE failure inside start()
+    # (ENOSPC-class) still reaches close(), never strands a half-open
+    # Live display (fail-loud, but tidy — #62 review NIT)
     try:
+        if bar is not None:
+            bar.start()
         try:
             stats = import_gyb(
                 root,

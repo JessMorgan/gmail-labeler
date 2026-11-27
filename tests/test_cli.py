@@ -3859,10 +3859,20 @@ def test_import_gyb_bar_wiring_determinate(
         app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
     )
     assert result.exit_code == 0
+    # stdout byte-identity while the bar is active (the Gmail twin's pin,
+    # mirrored): the summary contract survives the bar (#62 review MINOR)
+    assert result.stdout == (
+        "import-gyb: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 failed=0\n"
+    )
     assert seen["flag"] is True
     assert seen["label"] == "import-gyb"
     assert seen["determinate"] is True
     kinds = [c if isinstance(c, str) else c[0] for c in spy.calls]
-    assert kinds == ["start", "tick", "snap", "close"]  # one row in the fixture
-    snap = spy.calls[2][1]
-    assert snap.scanned == 1 and snap.total == 1 and snap.written == 1
+    # leading snapshot (exact total before row one), the row tick, the
+    # completion snapshot, one close (finally)
+    assert kinds == ["start", "snap", "tick", "snap", "close"]
+    snaps = [c for c in spy.calls if not isinstance(c, str)]
+    assert snaps[0][1].scanned == 0 and snaps[0][1].total == 1  # leading
+    assert snaps[1][1].scanned == 1 and snaps[1][1].total == 1  # completion
+    assert snaps[1][1].written == 1

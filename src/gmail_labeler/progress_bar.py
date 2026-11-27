@@ -38,23 +38,20 @@ from __future__ import annotations
 
 import sys
 import time
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+# rich.CONSOLE stays a module-level import (GuardedConsole subclasses it, and
+# typer already loads rich.console for its own help rendering); rich.PROGRESS
+# — the part that actually costs startup — is deferred into ImportBar.__init__
+# so no command pays for the bar it did not ask for (#62 review: the seam
+# module must not tax the flag-off path).
 from rich.console import Console
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    TaskID,
-    TaskProgressColumn,
-    TextColumn,
-    TimeElapsedColumn,
-    TimeRemainingColumn,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import TextIO
+
+    from rich.progress import TaskID
 
 # 10 Hz: above this the human eye sees blur, below it a stalled run looks
 # dead. The value is the adapter's own pacing policy, not a seam contract.
@@ -88,9 +85,10 @@ class CountSnapshot(Protocol):
     ``GybProgressSnapshot`` from #62); an engine-side rename breaks pyright
     here, not a KeyError mid-render. Read-only properties: the snapshots are
     frozen dataclasses, and a writable protocol member would (correctly) be
-    refused by pyright. ``total`` is deliberately NOT part of the protocol:
-    it is the GYB snapshot's extra field, read optionally below, and the
-    reason one bar may show a percentage while the other must not."""
+    refused by pyright. ``total`` is deliberately NOT part of this protocol:
+    it is the GYB snapshot's extra field, tested via the
+    ``DeterminateSnapshot`` sub-protocol below, and the reason one bar may
+    show a percentage while the other must not."""
 
     @property
     def scanned(self) -> int: ...
@@ -106,6 +104,19 @@ class CountSnapshot(Protocol):
 
     @property
     def failed_count(self) -> int: ...
+
+
+@runtime_checkable
+class DeterminateSnapshot(Protocol):
+    """A CountSnapshot that also carries the exact ``total`` (the GYB twin
+    only). A sub-protocol rather than an optional member of CountSnapshot:
+    ``isinstance`` is the typed existence test, so renaming
+    ``GybProgressSnapshot.total`` breaks pyright AND the runtime check —
+    the bar degrades to indeterminate only for a snapshot that genuinely
+    has no total, never for a renamed one."""
+
+    @property
+    def total(self) -> int: ...
 
 
 class ImportBar:
@@ -133,6 +144,16 @@ class ImportBar:
         clock: Callable[[], float] = time.monotonic,
         refresh_interval: float = DEFAULT_REFRESH_INTERVAL,
     ) -> None:
+        from rich.progress import (
+            BarColumn,
+            MofNCompleteColumn,
+            Progress,
+            TaskProgressColumn,
+            TextColumn,
+            TimeElapsedColumn,
+            TimeRemainingColumn,
+        )
+
         self._label = label
         self._clock = clock
         self._interval = refresh_interval
@@ -218,9 +239,11 @@ class ImportBar:
         self._failed = snap.failed_count
         if retried is not None:
             self._retried = retried
-        total = getattr(snap, "total", None)
-        if isinstance(total, int) and total >= 0 and total != self._total:
-            self._total = total
+        if isinstance(snap, DeterminateSnapshot):
+            # typed existence test (no getattr): see DeterminateSnapshot
+            total = snap.total
+            if total >= 0 and total != self._total:
+                self._total = total
         self._render(force=True)
 
     def tick(self) -> None:

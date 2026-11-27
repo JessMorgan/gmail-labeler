@@ -11,8 +11,12 @@ does not ship releases yet.
 - `--progress` on `dataset import-gmail` and `dataset import-gyb` (ticket
   #62): a live rich progress bar on STDERR, the Progress Seam's rendering
   consumer — the engines stay I/O-free (GYB gains the #61-twin optional
-  `on_page`/`on_row` callbacks; Gmail Import consumes the landed seam
-  unchanged, retry totals merged only via `ProgressSnapshot.retried_total`).
+  `on_page`/`on_row` callbacks and a leading snapshot fed by the new
+  `read_gyb_index(on_total=)` exact-count read; Gmail Import consumes the
+  landed seam unchanged, retry totals merged only via
+  `ProgressSnapshot.retried_total`). The rendering lives in a new
+  `progress_bar` adapter module (`GuardedConsole`, `ImportBar`,
+  `make_import_bar`).
   Free-axis decisions: **transient** line (erased on close; the stdout
   summary stays the single durable record, a permanent line would be a
   second worse copy); **10 Hz throttle** on row-level renders with

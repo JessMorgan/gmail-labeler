@@ -742,3 +742,163 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---- #62 progress seam: on_page/on_row callbacks (twin of #61's Gmail pair) ----
+
+
+def test_progress_snapshot_is_frozen_slots_ints_only() -> None:
+    # the #61 discipline, twin-pinned for GYB: frozen + slots + ints-only —
+    # a callback can neither mutate the run's accounting nor hold a live
+    # window into it, and NO string field exists to smuggle a body, a
+    # subject, or even an id past invariant #5 (ids ride on_row separately)
+    import dataclasses
+
+    from gmail_labeler.gyb_import import GybProgressSnapshot
+
+    assert dataclasses.is_dataclass(GybProgressSnapshot)
+    assert "__slots__" in vars(GybProgressSnapshot)
+    fields = {f.name: f.type for f in dataclasses.fields(GybProgressSnapshot)}
+    assert set(fields) == {
+        "scanned",
+        "written",
+        "skipped_present",
+        "skipped_draft_chat",
+        "failed_count",
+        "total_rows",
+    }
+    assert all(t == "int" for t in fields.values())  # annotations, ints only
+    snap = GybProgressSnapshot(1, 1, 0, 0, 0, 3)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snap.scanned = 99  # type: ignore[misc]
+
+
+def _seam_rows() -> list[tuple[str, str, list[str]]]:
+    return [
+        ("aaaa", "2026-07-15 10:00:00", ["INBOX", "Work"]),  # written
+        ("bbbb", "2026-07-15 10:01:00", ["DRAFT", "Work"]),  # policy_skip
+        ("cccc", "2026-07-15 10:02:00", ["INBOX"]),  # failed (eml deleted below)
+    ]
+
+
+def _seam_backup(tmp_path: Path) -> Path:
+    gyb = tmp_path / "gyb"
+    make_gyb(gyb, _seam_rows())
+    (gyb / "2026/7/15/cccc.eml").unlink()  # row present, file gone -> failed
+    return gyb
+
+
+def test_on_page_fires_at_walk_edges_with_exact_total(tmp_path: Path) -> None:
+    # start fire (counts zero, exact total known) + end fire (final counts
+    # mirror the returned stats) — the walk-edge twin of #61's page cadence
+    from gmail_labeler.gyb_import import import_gyb
+
+    gyb = _seam_backup(tmp_path)
+    store = CorpusStore(tmp_path / "corpus")
+    fired = []
+    stats = import_gyb(gyb, store, on_page=fired.append)
+    assert [s.scanned for s in fired] == [0, 3]
+    assert all(s.total_rows == 3 for s in fired)  # msg-db count, exact
+    assert fired[0].written == 0
+    end = fired[-1]
+    assert (end.scanned, end.written, end.skipped_present) == (
+        stats.scanned,
+        stats.written,
+        stats.skipped_present,
+    )
+    assert end.skipped_draft_chat == 1 and end.failed_count == 1
+
+
+def test_on_row_fires_per_row_with_outcome_and_fresh_snapshots(
+    tmp_path: Path,
+) -> None:
+    # every scanned row answers exactly once, AFTER its outcome is decided,
+    # with (fresh snapshot, store-key id, outcome) — the shared
+    # ImportOutcome vocabulary; snapshots are distinct objects per fire
+    from gmail_labeler.gyb_import import import_gyb
+
+    gyb = _seam_backup(tmp_path)
+    store = CorpusStore(tmp_path / "corpus")
+    events: list[tuple[int, str, str]] = []
+    snaps = []
+
+    def on_row(snap, mid, outcome):  # annotations inferred (test file style)
+        snaps.append(snap)
+        events.append((snap.scanned, mid, outcome))
+
+    import_gyb(gyb, store, on_row=on_row)
+    assert events == [
+        (1, "aaaa", "written"),
+        (2, "bbbb", "policy_skip"),
+        (3, "cccc", "failed"),
+    ]
+    assert len({id(s) for s in snaps}) == 3  # constructed fresh per fire
+    assert [s.total_rows for s in snaps] == [3, 3, 3]
+
+
+def test_on_row_reports_present_on_resume_run(tmp_path: Path) -> None:
+    # the skip-present pre-check answers 'present' without touching the
+    # .eml — invariant #2's corpus twin, visible on the seam
+    from gmail_labeler.gyb_import import import_gyb
+
+    gyb = tmp_path / "gyb"
+    make_gyb(gyb, _seam_rows()[:1])
+    import_gyb(gyb, CorpusStore(tmp_path / "corpus"))
+    events: list[str] = []
+    import_gyb(
+        gyb, CorpusStore(tmp_path / "corpus"), on_row=lambda s, m, o: events.append(o)
+    )
+    assert events == ["present"]
+
+
+def test_noop_and_bound_paths_follow_the_fire_discipline(tmp_path: Path) -> None:
+    # max_messages<=0 fires NOTHING (mirrors #61's no-op carve-out); the
+    # bound return still fires its end page (final counts before summary)
+    from gmail_labeler.gyb_import import import_gyb
+
+    gyb = _seam_backup(tmp_path)
+    store = CorpusStore(tmp_path / "corpus")
+    fired: list[int] = []
+    stats = import_gyb(
+        gyb, store, max_messages=0, on_page=lambda s: fired.append(s.scanned)
+    )
+    assert fired == [] and stats.scanned == 0
+    fired.clear()
+    stats = import_gyb(
+        gyb, store, max_messages=2, on_page=lambda s: fired.append(s.scanned)
+    )
+    assert fired == [0, 2] and stats.scanned == 2
+
+
+def test_raising_progress_callback_propagates(tmp_path: Path) -> None:
+    # fail-loud, mirroring #61: the engine deliberately does NOT catch
+    # callback exceptions — a broken renderer is a defect to surface, and
+    # resume is structural so the stopped run is simply re-run
+    from gmail_labeler.gyb_import import import_gyb
+
+    gyb = _seam_backup(tmp_path)
+    store = CorpusStore(tmp_path / "corpus")
+
+    def boom(snap, mid, outcome):
+        raise RuntimeError("renderer defect")
+
+    with pytest.raises(RuntimeError, match="renderer defect"):
+        import_gyb(gyb, store, on_row=boom)
+    # the first row was durably written before the stop (counts kept, re-run resumes)
+    assert {r.id for r in store.iter_records()} == {"aaaa"}
+
+
+def test_on_total_fires_once_before_first_row(tmp_path: Path) -> None:
+    # the read_gyb_index plumbing: exact count after the integrity checks,
+    # inside the same read snapshot; a never-iterated generator never fires
+    from gmail_labeler.gyb_import import read_gyb_index
+
+    gyb = _seam_backup(tmp_path)
+    db = gyb / "msg-db.sqlite"
+    fired: list[int] = []
+    rows = read_gyb_index(db, on_total=fired.append)
+    assert fired == []  # generator not started: no fire, no learned total
+    first = next(iter(rows))
+    assert fired == [3]  # exactly once, before the first row
+    assert first.id == "aaaa"
+    assert list(read_gyb_index(db)) == list(read_gyb_index(db))  # no on_total: fine

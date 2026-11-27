@@ -122,7 +122,13 @@ Every command takes `--config PATH`. `dataset import-gmail` takes `--query`
 runs), and `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
 completed page, `-vv` adds per-message outcome lines; a final line is also
 printed when the loop returns early — max-messages bound or page-fetch
-failure — while an exception abort prints nothing extra). stdout and exit
+failure — while an exception abort prints nothing extra). The opt-in
+`--progress` (ticket #62) instead paints a transient live progress bar on
+STDERR, fed by the same engine callbacks: a silent downgrade — no bar, no
+error — when stderr is not a TTY or `-v`/`-vv` is active (explicit progress
+lines win), indeterminate by design (no trustworthy total crosses the seam;
+`resultSizeEstimate` is a slop estimate and is not plumbed), and a dead
+stderr pipe closes its rendering permanently, never the run. stdout and exit
 codes are unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines and this import's own failure list — a dead stderr
 pipe costs the echoes, never the run or its typed exit, and failure-list
@@ -157,9 +163,14 @@ when the corpus has none, seeded from the first list page before any
 message is ingested (or warns and leaves the corpus birth-eligible when no
 seed is available); import never advances an existing cursor, and
 `dataset import-gyb` never writes one. `dataset import-gyb` takes
-`--path`, `--max-messages`, and
+`--path`, `--max-messages`,
+`--progress`, and
 `--system-labels` (comma-separated extras — the delimiter is a comma, so
-label names containing commas cannot be expressed via the flag); it does
+label names containing commas cannot be expressed via the flag); the GYB
+`--progress` bar is the determinate twin (#62): the msg-db row count is
+exact — read in the same snapshot as the stream — so the bar may show a
+real fraction, and the same silent-downgrade and dead-pipe discipline
+applies; it does
 not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail

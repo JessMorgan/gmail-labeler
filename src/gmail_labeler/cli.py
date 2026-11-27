@@ -10,11 +10,15 @@ yet" from "typo" — and never silently succeed.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import typer
+from rich.console import Console
 
 from .attribution import SIDECAR_FILTERS, SIDECAR_LABELS, parse_attribution
 from .gmail_import import DEFAULT_QUERY
@@ -30,7 +34,9 @@ if TYPE_CHECKING:
         ImportOutcome,
         ProgressSnapshot,
     )
+    from .gyb_import import GybProgressSnapshot
     from .label_sync import FullResyncStats, SyncStats
+    from .progress_bar import ProgressRenderer
 
 app = typer.Typer(
     help="Strictly-local Gmail auto-labeling, trained on your own inbox.",
@@ -214,6 +220,50 @@ def make_guarded_emit() -> Callable[[str], None]:
     return emit
 
 
+def _stderr_is_tty() -> bool:
+    """TTY gate seam for the #62 bar (tests force it). A closed/odd stderr
+    is answered False — the bar silently downgrades, never errors."""
+    try:
+        return bool(sys.stderr.isatty())
+    except (OSError, ValueError):
+        return False
+
+
+class _StderrConsole(Console):
+    """Console with rich's SystemExit-on-EPIPE replaced by a re-raise.
+    Default rich swallows the writer's BrokenPipeError deep inside
+    ``_check_buffer`` and exits the process (SystemExit(1)) — that would
+    outrun the bar's guard and break the #61 contract the bar inherits
+    (EPIPE costs the rendering, never the run or its typed exit). Raising
+    here lets the adapter's BrokenPipe guard close the channel and the run
+    continue. Any other write error was never rich's to catch and
+    propagates untouched."""
+
+    def on_broken_pipe(self) -> None:
+        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+
+def _progress_console() -> Console:
+    """Console seam for the #62 bar: STDERR only (the stdout summary is a
+    machine-parseable contract). Tests inject a Console over a capture."""
+    return _StderrConsole(stderr=True)
+
+
+def _make_bar(command: str, *, json_mode: bool = False) -> ProgressRenderer:
+    """One home for the #62 suppression gate at the call sites: the factory
+    decides TTY/--json suppression (silent downgrade); verbosity is each
+    command's own half of the gate (explicit -v/-vv lines win, so no bar is
+    constructed while they render)."""
+    from .progress_bar import make_progress_renderer
+
+    return make_progress_renderer(
+        command=command,
+        tty=_stderr_is_tty(),
+        json_mode=json_mode,
+        console=_progress_console(),
+    )
+
+
 def _render_failures(
     failed: list[tuple[str, str]],
     *,
@@ -338,6 +388,18 @@ def dataset_import_gmail(
             "unchanged at every level (ticket #61)"
         ),
     ),
+    progress: bool = typer.Option(
+        False,
+        "--progress",
+        help=(
+            "Transient live progress bar on STDERR while the import runs, "
+            "fed by the same engine callbacks as -v (ticket #62). Silent "
+            "downgrade — no bar, no error, run unchanged — when stderr is "
+            "not a TTY or -v/-vv is active (explicit progress lines win); "
+            "indeterminate by design (no trustworthy total crosses the "
+            "seam); stdout and exit codes unchanged"
+        ),
+    ),
 ) -> None:
     """Import labeled mail from the Gmail API into the corpus.
 
@@ -397,6 +459,33 @@ def dataset_import_gmail(
 
     on_page = _page_line if verbose >= 1 else None
     on_message = _message_line if verbose >= 2 else None
+    # #62: the opt-in live bar — the Progress Seam's rendering consumer.
+    # Verbosity is this command's half of the suppression gate: with -v/-vv
+    # active no bar is constructed (explicit progress lines win and keep
+    # rendering); the factory owns the TTY/--json half and answers with a
+    # disabled renderer on the silent downgrade. When enabled, the bar
+    # takes the on_page slot that -v would own — page-cadence snapshots are
+    # its only counter source (the seam's frozen values, never a
+    # hand-rolled tally), and retried rides the snapshot's derived
+    # retried_total merge exactly like the -v line (contract #62: the ONE
+    # merge home).
+    bar = _make_bar("import-gmail") if progress and verbose < 1 else None
+    if bar is not None and bar.enabled:
+
+        def _bar_page(snap: ProgressSnapshot) -> None:
+            assert bar is not None  # closure-narrowing aid, never a guard
+            bar.update(
+                scanned=snap.scanned,
+                written=snap.written,
+                skipped_present=snap.skipped_present,
+                skipped_draft_chat=snap.skipped_draft_chat,
+                failed=snap.failed_count,
+                retried=snap.retried_total(bootstrap.retried),
+                force=True,  # page edge: repaint now, throttle between
+            )
+
+        on_page = _bar_page
+
     try:
         write_filters_snapshot(store, filters)
         write_labels_snapshot(store, id_to_name)
@@ -415,6 +504,13 @@ def dataset_import_gmail(
     except (GmailError, CorpusError) as e:
         typer.echo(f"import failed: {e}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+    finally:
+        # the transient line must be gone before the stdout summary and
+        # the stderr failure list print — on every path, including a
+        # callback that failed loud (cleanup itself fully guarded so it
+        # never masks the unwinding error)
+        if bar is not None:
+            bar.close()
     stats.retried += bootstrap.retried  # settings blips count too
     typer.echo(
         f"import-gmail: scanned={stats.scanned} written={stats.written} "
@@ -461,6 +557,18 @@ def dataset_import_gyb(
             "tokens alone"
         ),
     ),
+    progress: bool = typer.Option(
+        False,
+        "--progress",
+        help=(
+            "Transient live progress bar on STDERR while the import runs, "
+            "fed by the engine's on_page/on_row callbacks (ticket #62). "
+            "Silent downgrade — no bar, no error, run unchanged — when "
+            "stderr is not a TTY; determinate by design (the msg-db row "
+            "count is exact, read in the same snapshot as the stream); "
+            "stdout and exit codes unchanged"
+        ),
+    ),
 ) -> None:
     """Import a Got Your Back backup directory into the corpus.
 
@@ -492,6 +600,43 @@ def dataset_import_gyb(
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     store = CorpusStore(cfg.corpus.dir)
     _dataset_store_modes(store)
+    # #62: the opt-in live bar for the GYB twin (see import-gmail's site
+    # for the shared posture). This command has no verbosity ladder, so
+    # the factory's TTY/--json gate is the whole suppression contract (and
+    # there is no --json path here — the gate is uniform anyway). The bar
+    # consumes BOTH callbacks: walk-edge fires (start, bound, completion)
+    # repaint with the exact total; row fires move the fill between edges,
+    # throttled — counters come only from the engine's frozen snapshots.
+    bar = _make_bar("import-gyb") if progress else None
+    on_page = on_row = None
+    if bar is not None and bar.enabled:
+
+        def _bar_page(snap: GybProgressSnapshot) -> None:
+            assert bar is not None  # closure-narrowing aid, never a guard
+            bar.update(
+                scanned=snap.scanned,
+                written=snap.written,
+                skipped_present=snap.skipped_present,
+                skipped_draft_chat=snap.skipped_draft_chat,
+                failed=snap.failed_count,
+                total=snap.total_rows,
+                force=True,  # walk edge: repaint now
+            )
+
+        def _bar_row(
+            snap: GybProgressSnapshot, _mid: str, _outcome: ImportOutcome
+        ) -> None:
+            assert bar is not None  # closure-narrowing aid, never a guard
+            bar.update(
+                scanned=snap.scanned,
+                written=snap.written,
+                skipped_present=snap.skipped_present,
+                skipped_draft_chat=snap.skipped_draft_chat,
+                failed=snap.failed_count,
+                total=snap.total_rows,
+            )
+
+        on_page, on_row = _bar_page, _bar_row
     try:
         stats = import_gyb(
             root,
@@ -500,6 +645,8 @@ def dataset_import_gyb(
             system_labels_extra=frozenset(
                 part.strip() for part in system_labels.split(",") if part.strip()
             ),
+            on_page=on_page,
+            on_row=on_row,
         )
     except (CorpusError, GybImportError) as e:
         # GybImportError: corrupt DB, foreign schema, locked file, index
@@ -520,6 +667,11 @@ def dataset_import_gyb(
         )
         typer.echo(f"import failed: {e}{state}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+    finally:
+        # transient line gone before the stdout summary and every NOTE
+        # echo, on every path (same posture as import-gmail, #62)
+        if bar is not None:
+            bar.close()
     typer.echo(
         f"import-gyb: scanned={stats.scanned} written={stats.written} "
         f"skipped_present={stats.skipped_present} "

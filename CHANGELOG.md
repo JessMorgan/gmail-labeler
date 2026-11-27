@@ -8,6 +8,26 @@ does not ship releases yet.
 
 ### Added
 
+- `dataset import-gmail --progress` / `dataset import-gyb --progress`:
+  a transient live Progress Bar on STDERR — the rendering consumer of the
+  Progress Seam (new GLOSSARY term). Opt-in, default off, CLI-only (no
+  config key); stdout (including `--json` paths) and exit codes stay
+  byte-identical. Silent downgrade — no bar, no error — when stderr is
+  not a TTY, when `-v`/`-vv` is active (explicit progress lines win), or
+  on a `--json` output path. import-gmail consumes the #61 seam exactly
+  (frozen `ProgressSnapshot`s; the retry counter is the snapshot's derived
+  `retried_total` merge, never a hand-rolled one) and renders
+  indeterminate — `resultSizeEstimate` is a slop estimate and does not
+  cross the seam, so the bar never fakes a fraction. import-gyb gains the
+  twin `on_page`/`on_row` callbacks (frozen slots `GybProgressSnapshot`,
+  ints-only, fresh per fire, ids only on the row argument — invariant 5)
+  and renders determinate from the exact msg-db row count, read in the
+  same snapshot transaction as the stream. Repaints throttle to ~4/s with
+  a forced repaint on every page/walk-edge fire; the first BrokenPipeError
+  closes the bar's rendering permanently (#61's guard, mirrored — and
+  rich's SystemExit-on-EPIPE is re-raised as BrokenPipeError so the guard
+  can honor it); any other write error propagates fail-loud, and the
+  engine deliberately does not catch callback exceptions (ticket #62).
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
   (`on_page`/`on_message`) that hand the CLI frozen `ProgressSnapshot`s —

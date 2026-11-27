@@ -14,7 +14,9 @@ does not ship releases yet.
   config key); stdout (including `--json` paths) and exit codes stay
   byte-identical. Silent downgrade — no bar, no error — when stderr is
   not a TTY, when `-v`/`-vv` is active (explicit progress lines win), or
-  on a `--json` output path. import-gmail consumes the #61 seam exactly
+  on a `--json` output path (anticipatory: the acquisition commands carry
+  no `--json` path today; the factory gate is unit-pinned). import-gmail
+  consumes the #61 seam exactly
   (frozen `ProgressSnapshot`s; the retry counter is the snapshot's derived
   `retried_total` merge, never a hand-rolled one) and renders
   indeterminate — `resultSizeEstimate` is a slop estimate and does not

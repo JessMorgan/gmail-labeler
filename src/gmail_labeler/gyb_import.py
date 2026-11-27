@@ -54,9 +54,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from .corpus_record import CorpusRecord, body_hash
+from .corpus_record import CorpusRecord, ImportOutcome, body_hash
 from .corpus_store import CorpusError, CorpusStore
-from .gmail_import import ImportOutcome
 from .labels import EXCLUDED_CORPUS_LABEL_IDS, is_system_label_id
 from .mime_extract import parse_mime
 

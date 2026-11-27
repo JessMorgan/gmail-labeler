@@ -10,9 +10,7 @@ yet" from "typo" — and never silently succeed.
 
 from __future__ import annotations
 
-import errno
 import json
-import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -229,24 +227,14 @@ def _stderr_is_tty() -> bool:
         return False
 
 
-class _StderrConsole(Console):
-    """Console with rich's SystemExit-on-EPIPE replaced by a re-raise.
-    Default rich swallows the writer's BrokenPipeError deep inside
-    ``_check_buffer`` and exits the process (SystemExit(1)) — that would
-    outrun the bar's guard and break the #61 contract the bar inherits
-    (EPIPE costs the rendering, never the run or its typed exit). Raising
-    here lets the adapter's BrokenPipe guard close the channel and the run
-    continue. Any other write error was never rich's to catch and
-    propagates untouched."""
-
-    def on_broken_pipe(self) -> None:
-        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
-
-
 def _progress_console() -> Console:
     """Console seam for the #62 bar: STDERR only (the stdout summary is a
-    machine-parseable contract). Tests inject a Console over a capture."""
-    return _StderrConsole(stderr=True)
+    machine-parseable contract), and the EPIPE re-raise subclass so the
+    bar's guard — not rich's SystemExit — decides the run's fate. Tests
+    inject a Console over a capture."""
+    from .progress_bar import StderrConsole
+
+    return StderrConsole(stderr=True)
 
 
 def _make_bar(command: str, *, json_mode: bool = False) -> ProgressRenderer:
@@ -471,10 +459,10 @@ def dataset_import_gmail(
     # merge home).
     bar = _make_bar("import-gmail") if progress and verbose < 1 else None
     if bar is not None and bar.enabled:
+        _bar = bar  # narrowed local: closures survive without -O (review NIT)
 
         def _bar_page(snap: ProgressSnapshot) -> None:
-            assert bar is not None  # closure-narrowing aid, never a guard
-            bar.update(
+            _bar.update(
                 scanned=snap.scanned,
                 written=snap.written,
                 skipped_present=snap.skipped_present,
@@ -499,16 +487,23 @@ def dataset_import_gmail(
             on_message=on_message,
         )
     except GmailAuthError as e:  # revoked token mid-run: the fix is human
+        if bar is not None:
+            bar.close()  # erase the transient frame BEFORE the error echo (#62 review)
         typer.echo(f"auth: {e}", err=True)
         raise typer.Exit(code=_AUTH_ERROR_EXIT) from None
     except (GmailError, CorpusError) as e:
+        if bar is not None:
+            bar.close()  # erase the transient frame BEFORE the error echo (#62 review)
         typer.echo(f"import failed: {e}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     finally:
         # the transient line must be gone before the stdout summary and
         # the stderr failure list print — on every path, including a
         # callback that failed loud (cleanup itself fully guarded so it
-        # never masks the unwinding error)
+        # never masks the unwinding error). The except branches above
+        # close FIRST (idempotent) so the error echo never lands on a
+        # live frame (#62 review MAJOR); close-forever makes the
+        # double-close free.
         if bar is not None:
             bar.close()
     stats.retried += bootstrap.retried  # settings blips count too
@@ -610,10 +605,10 @@ def dataset_import_gyb(
     bar = _make_bar("import-gyb") if progress else None
     on_page = on_row = None
     if bar is not None and bar.enabled:
+        _bar = bar  # narrowed local: closures survive without -O (review NIT)
 
         def _bar_page(snap: GybProgressSnapshot) -> None:
-            assert bar is not None  # closure-narrowing aid, never a guard
-            bar.update(
+            _bar.update(
                 scanned=snap.scanned,
                 written=snap.written,
                 skipped_present=snap.skipped_present,
@@ -626,8 +621,7 @@ def dataset_import_gyb(
         def _bar_row(
             snap: GybProgressSnapshot, _mid: str, _outcome: ImportOutcome
         ) -> None:
-            assert bar is not None  # closure-narrowing aid, never a guard
-            bar.update(
+            _bar.update(
                 scanned=snap.scanned,
                 written=snap.written,
                 skipped_present=snap.skipped_present,
@@ -654,6 +648,8 @@ def dataset_import_gyb(
         # never a silent partial import. Anything else (plain ValueError
         # etc.) is a REAL defect and must surface as one, not be laundered
         # into an operator message.
+        if bar is not None:
+            bar.close()  # erase the transient frame BEFORE the error echo (#62 review)
         partial = getattr(e, "stats", None)
         state = (
             # the rejection count rides the aborted-run echo too (ticket
@@ -669,7 +665,9 @@ def dataset_import_gyb(
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     finally:
         # transient line gone before the stdout summary and every NOTE
-        # echo, on every path (same posture as import-gmail, #62)
+        # echo, on every path (same posture as import-gmail, #62; the
+        # except branch closes FIRST — idempotent — so the error echo
+        # never lands on a live frame)
         if bar is not None:
             bar.close()
     typer.echo(

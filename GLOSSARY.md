@@ -230,7 +230,8 @@ The rendering *consumer* of the Progress Seam: the opt-in (`--progress`)
 transient STDERR line a dataset acquisition command paints while it runs.
 A silent downgrade, never an error, when STDERR is not a TTY, when
 explicit progress lines are already rendering (-v/-vv win), or on a
---json output path. It never fakes determinism: a determinate fill
+--json output path (anticipatory: the acquisition commands carry no
+--json path today, and the gate is unit-pinned at the factory). It never fakes determinism: a determinate fill
 renders only when the engine carries an exact total across the seam (GYB
 Import's msg-db row count); the Gmail Import's bar is indeterminate
 because `resultSizeEstimate` is a slop estimate that does not cross the
@@ -240,7 +241,8 @@ _Avoid_: conflating it with the Progress Seam (the seam is the contract;
 the bar is one rendering of it, and logs or -v lines are others).
 
 **Import Outcome**:
-The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
+The per-row verdict of an Acquisition Engine import — Gmail or GYB —
+*Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),
 *Policy Skip* (excluded at ingest by policy, e.g. draft/chat traffic),
 *Failed* (not durably recorded this run; reported by id).

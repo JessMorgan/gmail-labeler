@@ -52,7 +52,8 @@ lands.
 - `src/gmail_labeler/` — landed: `config`, `labels`, `corpus_record`,
   `corpus_store`, `mime_extract`, `analyze`, `attribution`, `sync_cursor`,
   `auth`, `tokens`, `gmail_client`, `gmail_errors`, `fake_gmail`,
-  `gmail_import`, `gyb_import`, `retry`, `label_sync`, `cli`. Planned
+  `gmail_import`, `gyb_import`, `retry`, `label_sync`, `progress_bar`,
+  `cli`. Planned
   (later phases): model core (`dataset` build, `thresholds`, `graduation`,
   `eval`) + `model` and `daemon` adapters.
 - `train/` — planned: fine-tune recipe (HF `Trainer`), checkpoint output
@@ -63,7 +64,8 @@ lands.
   `dataset {import-gmail,import-gyb,sync-labels,analyze}` are wired (the
   acquisition pair is pinned by ADR-0006; the old `export` name is a usage
   error, no alias; `sync-labels` is the spec #64 event walk plus its
-  `--full-resync` recovery path and the `--also-*` composites, #73/#74/#75);
+  `--full-resync` recovery path and the `--also-*` composites, #73/#74/#75;
+  both import commands take the opt-in `--progress` bar, #62);
   `train`, `eval`,
   `shadow {run,report}`, `apply`, `daemon`, `status` are frozen by the
   design conversation, not yet wired — change names with cause.

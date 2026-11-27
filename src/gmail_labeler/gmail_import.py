@@ -21,10 +21,15 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal
 
 from .attribution import SIDECAR_FILTERS, SIDECAR_LABELS
-from .corpus_record import CorpusRecord, DateProvenance, body_hash, utc_datetime
+from .corpus_record import (  # ImportOutcome re-exported: #61 call sites
+    CorpusRecord,
+    DateProvenance,
+    ImportOutcome,
+    body_hash,
+    utc_datetime,
+)
 from .corpus_store import CorpusStore
 from .gmail_client import FilterInfo, GmailClient, MessagePage
 from .gmail_errors import GmailError
@@ -67,12 +72,9 @@ DEFAULT_QUERY = "in:anywhere -in:spam -in:trash -in:draft"
 # (ticket #73 generalization); the constant is imported here for the
 # default arguments below — the loop itself no longer lives in this module.
 
-# Per-stub outcome vocabulary (#61): the shared name for the loop's branches,
-# used by _import_one, the on_message callback, and the CLI renderer —
-# documentation + completion today (these modules are pyright `basic`, where
-# a typo'd comparison is NOT gated until the strict migration); a type error
-# then (#62's bar is the declared next consumer).
-ImportOutcome = Literal["written", "present", "failed", "policy_skip"]
+# (ImportOutcome — the per-stub outcome vocabulary — moved to
+# corpus_record.py in #62's review round so the GYB twin can share it
+# without importing the Gmail engine; re-exported above for #61 call sites.)
 
 
 @dataclass

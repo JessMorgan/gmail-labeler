@@ -25,6 +25,16 @@ from typing import Literal, cast, get_args
 
 Source = Literal["api", "gyb"]
 
+# Per-row/stub outcome vocabulary (#61, shared home decided in #62 review):
+# the loop's branches, the on_message/on_row callbacks, and the CLI
+# renderers all use these names — documentation + completion today (the
+# importing modules are pyright `basic`, where a typo'd comparison is NOT
+# gated until the strict migration); a type error then. Lives here, not in
+# gmail_import, so the GYB twin (#62) shares the vocabulary without the
+# offline adapter depending on the Gmail engine module for one Literal
+# (GLOSSARY: Import Outcome — both acquisition engines emit it).
+ImportOutcome = Literal["written", "present", "failed", "policy_skip"]
+
 # Where the record's date came from (GLOSSARY: Date Provenance).
 # Convention: writers stamp one of the first three; "unknown" is
 # RESERVED for the reader — the explicit default for pre-existing lines

@@ -17,9 +17,11 @@ Posture (free-axis decisions, recorded in the #62 commit):
   factory returns a disabled renderer and the call site wires NO engine
   callback at all — the run is then byte-identical to the no-flag path.
 - Throttle: one repaint per ``refresh_per_second`` at most, plus a forced
-  repaint on every page/walk-edge fire; row fires only update the fields.
-  ``auto_refresh=False`` keeps every write inside this object's guard —
-  no Live refresh thread can raise outside it.
+  repaint on every page/walk-edge fire; a throttled row fire paints nothing
+  and formats nothing (the next repaint carries the latest cumulative
+  snapshot). ``auto_refresh=False`` and ``redirect_*=False`` keep every
+  write — and only the bar's writes — inside this object's guard: no Live
+  refresh thread can raise outside it, and no stdio proxy ever exists.
 - Never fake determinism: a bar with an exact total (GYB's msg-db count,
   same read snapshot as the stream) draws a real fraction; the Gmail
   import has no total across its seam (``resultSizeEstimate`` is a slop
@@ -38,6 +40,8 @@ Posture (free-axis decisions, recorded in the #62 commit):
 from __future__ import annotations
 
 import contextlib
+import errno
+import os
 import time
 from typing import Protocol
 
@@ -50,6 +54,22 @@ from rich.progress import (
     TextColumn,
     TimeElapsedColumn,
 )
+
+
+class StderrConsole(Console):
+    """Console with rich's SystemExit-on-EPIPE replaced by a re-raise.
+    Default rich swallows the writer's BrokenPipeError deep inside
+    ``_check_buffer`` and exits the process (SystemExit(1)) — that would
+    outrun the bar's guard and break the #61 contract the bar inherits
+    (EPIPE costs the rendering, never the run or its typed exit). Raising
+    here lets the adapter's BrokenPipe guard close the channel and the run
+    continue. Any other write error was never rich's to catch and
+    propagates untouched. Lives beside the guard it feeds; the CLI seam
+    (``cli._progress_console``) builds this class over stderr, and tests
+    build it over capture streams."""
+
+    def on_broken_pipe(self) -> None:
+        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
 
 
 class ProgressRenderer(Protocol):
@@ -131,6 +151,13 @@ class _Bar:
             console=console,
             transient=True,
             auto_refresh=False,
+            # review MINOR: rich's Live defaults proxy sys.stdout/sys.stderr
+            # for the bar's lifetime — that would route any mid-run stdout
+            # write to stderr (breaking contract #2 structurally, not just
+            # by convention) and leak the proxies past a mid-run EPIPE.
+            # The bar writes ONLY through its injected console.
+            redirect_stdout=False,
+            redirect_stderr=False,
             refresh_per_second=refresh_per_second,
         )
 
@@ -161,7 +188,6 @@ class _Bar:
         counts: str,
         done: str,
         total: int | None,
-        force: bool,
     ) -> None:
         if self._task is None:
             self._progress.start()
@@ -188,10 +214,11 @@ class _Bar:
             self._progress.update(
                 self._task, cmd=self._command, done=done, counts=counts
             )
-        now = time.monotonic()
-        if force or now - self._last_render >= self._interval:
-            self._progress.refresh()
-            self._last_render = now
+        # every _paint repaints: the throttle gate lives in update(), so
+        # a non-forced fire that reaches here has already earned its slot
+        # (review NIT: string work happens only on a real repaint)
+        self._progress.refresh()
+        self._last_render = time.monotonic()
         self._painted = True  # a frame reached the pipe: close must erase it
 
     def _die(self) -> None:
@@ -219,14 +246,21 @@ class _Bar:
     ) -> None:
         if self._closed:
             return
+        if (
+            self._task is not None
+            and not force
+            and time.monotonic() - self._last_render < self._interval
+        ):
+            # throttled fire: nothing is painted and nothing is formatted —
+            # the next repaint carries the latest cumulative snapshot
+            # anyway (review NIT: the hot row path costs one clock read)
+            return
         counts = self._counts(
             written, skipped_present, skipped_draft_chat, failed, retried
         )
         done = f"{scanned}/{total}" if total is not None else str(scanned)
         try:
-            self._paint(
-                scanned=scanned, counts=counts, done=done, total=total, force=force
-            )
+            self._paint(scanned=scanned, counts=counts, done=done, total=total)
         except BrokenPipeError:
             self._die()
 
@@ -254,7 +288,12 @@ def make_progress_renderer(
     or a --json output path yields the disabled renderer — the command
     runs normally, no bar, no error. Verbosity is the CALL SITE's half of
     the gate (only import-gmail has -v/-vv, and it wires no callback when
-    verbose, so the explicit lines always win)."""
+    verbose, so the explicit lines always win). ANTICIPATORY, stated
+    plainly: neither acquisition command has a --json output path today
+    (only analyze does, and it is not a long-running engine consumer), so
+    the json_mode branch can only fire for a future JSON-capable command
+    — it is unit-pinned directly (test_progress_bar_factory) rather than
+    through a CLI path that does not exist."""
     if json_mode or not tty:
         return _DisabledRenderer()
     return _Bar(command, console, refresh_per_second)

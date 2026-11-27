@@ -4,7 +4,7 @@ import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import typer
@@ -3596,12 +3596,13 @@ def _bar_console(
     the capture — the ONLY thing changed vs a real terminal run is where
     the frames land; stdout/exit codes must be untouched."""
     import gmail_labeler.cli as cli
+    from gmail_labeler.progress_bar import StderrConsole
 
     monkeypatch.setattr(cli, "_stderr_is_tty", lambda: tty)
     monkeypatch.setattr(
         cli,
         "_progress_console",
-        lambda: cli._StderrConsole(file=file, force_terminal=True),
+        lambda: StderrConsole(file=file, force_terminal=True),
     )
     return file
 
@@ -3775,7 +3776,7 @@ def test_import_gmail_progress_bar_shares_the_retried_total_merge(
 def test_import_gmail_progress_broken_pipe_closes_rendering_permanently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # EPIPE on the bar channel must not [KEYWORD_REDACTED] the run (#61's
+    # EPIPE on the bar channel must not abort the run (#61's
     # posture, mirrored): the first failure closes the rendering forever —
     # one attempt total across both pages, no traceback, stdout summary
     # and typed exit intact
@@ -3886,3 +3887,149 @@ def test_import_gyb_progress_broken_pipe_closes_rendering_permanently(
     assert result.exit_code == 0
     assert result.stdout == _GYB_SUMMARY
     assert boom.attempts == 1
+
+
+def _order_log_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str]]:
+    """ONE ordered log across both stderr surfaces the failure paths
+    touch: the bar's console file appends ("bar", chunk); typer.echo's
+    err-stream calls append ("echo", line) instead of running. Order is
+    the #62 review MAJOR: the transient frame must be erased (close)
+    BEFORE the typed error echoes, so the message never lands glued onto
+    a live frame and nothing renders after it."""
+    import gmail_labeler.cli as cli
+    from gmail_labeler.progress_bar import StderrConsole
+
+    log: list[tuple[str, str]] = []
+
+    class _OrderStream:
+        def write(self, s: str) -> int:
+            log.append(("bar", s))
+            return len(s)
+
+        def flush(self) -> None:
+            return None
+
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr(cli, "_stderr_is_tty", lambda: True)
+    monkeypatch.setattr(
+        cli,
+        "_progress_console",
+        # cast: a duck-typed capture stream, not a real IO[str] (test-only seam)
+        lambda: StderrConsole(file=cast("Any", _OrderStream()), force_terminal=True),
+    )
+    import typer as _typer
+
+    real_echo = _typer.echo
+
+    def spy_echo(message: object = None, **kw: Any) -> Any:
+        if kw.get("err"):
+            log.append(("echo", str(message)))
+            return None
+        return real_echo(message, **kw)
+
+    monkeypatch.setattr(_typer, "echo", spy_echo)
+    return log
+
+
+def _echo_after_last_bar_write(log: list[tuple[str, str]], needle: str) -> int:
+    """Index of the ("echo", needle…) entry; asserts it exists and that NO
+    bar write follows it (the erase happened first). Returns the echo
+    index for further assertions."""
+    idx = next(
+        i for i, (kind, text) in enumerate(log) if kind == "echo" and needle in text
+    )
+    assert all(kind != "bar" for kind, _ in log[idx + 1 :]), (
+        "the bar rendered AFTER the error echo — the transient frame was "
+        "not closed before the message (the #62 review MAJOR)"
+    )
+    return idx
+
+
+def test_import_gmail_progress_bar_erased_before_error_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # mid-run token revocation with the bar live: exit 4, the auth echo is
+    # the last stderr thing that happens, and the bar's frames were erased
+    # before it — the failure path with the bar enabled (review MINOR gap)
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import GmailAuthError
+
+    msgs = [
+        FakeMessage(
+            id="aaa",
+            eml=b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+        ),
+        FakeMessage(
+            id="bbb",
+            eml=b"Subject: y\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+        ),
+    ]
+    cfg = _import_gmail_cfg(tmp_path)
+    # pre-seed aaa (one clean bounded run): on the bar run, aaa is
+    # skip-present (no fetch), page 1 COMPLETES and paints a frame, and
+    # bbb's fetch is the one that dies — the abort lands mid-run with a
+    # live frame, the review's exact repro shape
+    monkeypatch.setattr(
+        cli,
+        "_import_gmail_client",
+        lambda c: FakeGmailClient(messages=msgs, page_size=1),
+    )
+    runner.invoke(
+        app, ["dataset", "import-gmail", "--config", str(cfg), "--max-messages", "1"]
+    )
+    fake = FakeGmailClient(messages=msgs, page_size=1)
+    fake.fail("get_message", GmailAuthError("revoked mid-run", status=401))  # bbb dies
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda c: fake)
+    log = _order_log_streams(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 4
+    idx = _echo_after_last_bar_write(log, "auth: revoked mid-run")
+    assert any(kind == "bar" for kind, _ in log[:idx])  # frames painted first
+
+
+def test_import_gyb_progress_bar_erased_before_error_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # escaping message_filename with the bar live (the repro from the
+    # review's real-pty run): exit 5, error echo last, frames erased first
+    import sqlite3
+
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    con = sqlite3.connect(gyb / "msg-db.sqlite")
+    con.executescript(
+        "CREATE TABLE messages (message_num INTEGER PRIMARY KEY,"
+        " message_filename TEXT, message_internaldate TEXT);"
+        "CREATE TABLE labels (message_num INTEGER, label TEXT);"
+        "CREATE TABLE uids (message_num INTEGER PRIMARY KEY, uid TEXT);"
+        "INSERT INTO messages VALUES (1, '../evil.eml', '2026-07-15 10:00:00');"
+        "INSERT INTO uids VALUES (1, 'dead');"
+    )
+    con.commit()
+    con.close()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    log = _order_log_streams(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5
+    idx = _echo_after_last_bar_write(log, "import failed:")
+    assert any(kind == "bar" for kind, _ in log[:idx])

@@ -13,7 +13,8 @@ does not ship releases yet.
   frozen count snapshots to STDERR — rendering stays out of the engine, stdout
   stays byte-identical (including the `--json` shapes, which have none yet).
   Opt-in, default off; transient (gone before the post-run summary); a silent
-  downgrade — never a warning or error — on a non-TTY channel, on an active
+  downgrade — never a warning or error — on a non-terminal channel (rich's
+  own detection — a TTY, FORCE_COLOR / TTY_COMPATIBLE), on an active
   `-v`/`-vv` level, or on a `--json` output path; a dead stderr pipe closes
   only the channel, never the run. Free-axis decisions: single-task layout
   (`description` + bar + counts summary), a 0.1 s refresh throttle, and a

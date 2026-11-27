@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 
+import pytest
+
 from gmail_labeler.progress_bar import LiveProgressBar
 
 
@@ -227,3 +229,81 @@ def test_missing_isatty_is_a_safe_false_not_a_crash() -> None:
     bar.start()  # never raises AttributeError from the engine path
     bar.update(completed=None, total=None, summary="scanned=1")
     bar.close()  # never raises
+
+
+def _eio_stream():
+    class EIOStream(io.StringIO):
+        """Writes raise a generic OSError — NEVER a BrokenPipeError."""
+
+        def write(self, s):
+            raise OSError(5, "EIO")
+
+        def flush(self):
+            raise OSError(5, "EIO")
+
+        def isatty(self):
+            return True
+
+    return EIOStream()
+
+
+def test_non_broken_pipe_error_is_not_swallowed_by_start() -> None:
+    # only BrokenPipeError kills the channel — a generic OSError is a real
+    # defect and propagates fail-loud (#61 narrow-guard discipline)
+    bar = LiveProgressBar(title="t", stream=_eio_stream())
+    with pytest.raises(OSError, match="EIO"):
+        bar.start()
+
+
+def test_non_broken_pipe_error_is_not_swallowed_by_close() -> None:
+    # same contract on the close path — once started, close() must raise
+    # the generic fault, never swallow it behind a decorative feature
+    class Toggleable(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = False
+
+        def write(self, s):
+            if self.fail:
+                raise OSError(5, "EIO")
+            return super().write(s)
+
+        def flush(self):
+            if self.fail:
+                raise OSError(5, "EIO")
+            return super().flush()
+
+        def isatty(self):
+            return True
+
+    stream = Toggleable()
+    bar = LiveProgressBar(title="t", stream=stream)
+    bar.start()  # initial paint succeeds
+    stream.fail = True
+    with pytest.raises(OSError, match="EIO"):
+        bar.close()
+
+
+def test_non_broken_pipe_error_is_not_swallowed_by_flush() -> None:
+    # a flush-side generic OSError propagates too — the same narrow guard
+    class FlushEIO(io.StringIO):
+        def flush(self):
+            raise OSError(5, "EIO")
+
+        def isatty(self):
+            return True
+
+    bar = LiveProgressBar(title="t", stream=FlushEIO())
+    with pytest.raises(OSError, match="EIO"):
+        bar.start()
+
+
+def test_delegated_attribute_on_uninitialized_wrapper_raises_cleanly() -> None:
+    # a bare wrapper (copy/pickle/partial construction — no _stream yet):
+    # delegating an attribute must surface a clean AttributeError, never
+    # an unbounded recursion (#61 narrow-guard discipline)
+    from gmail_labeler.progress_bar import _GuardedStream
+
+    wrapper = _GuardedStream.__new__(_GuardedStream)
+    with pytest.raises(AttributeError):
+        _ = wrapper.fileno()

@@ -3915,3 +3915,38 @@ def test_import_gyb_failure_path_closes_bar_before_echo(
     echo = result.stderr.find("import failed")
     assert restore != -1 and echo != -1 and restore < echo  # bar closed first
     assert "import failed" in result.stderr.rstrip().splitlines()[-1]
+
+
+def test_import_gmail_operation_failure_closes_bar_before_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the third close-before-echo branch — the operation catch — closes
+    # the bar before the failure echo lands. The operation catch fires on a
+    # structural store fault (CorpusError), which is deliberately fatal and
+    # never tallied in the failed list.
+    import gmail_labeler.cli as cli
+    import gmail_labeler.corpus_store as corpus_store
+
+    fake = _progress_fake()
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+
+    def boom(self: object, record: object, body: object) -> bool:
+        raise corpus_store.CorpusError("disk gone mid-revision")
+
+    monkeypatch.setattr(corpus_store.CorpusStore, "put", boom)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 5
+    restore = result.stderr.rfind("\x1b[?25h")
+    echo = result.stderr.find("import failed:")
+    assert restore != -1 and echo != -1 and restore < echo  # bar closed first
+    assert "import failed" in result.stderr.rstrip().splitlines()[-1]

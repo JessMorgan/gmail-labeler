@@ -27,9 +27,9 @@ from rich.progress import BarColumn, Progress, TextColumn
 
 # Refresh throttle — the bar paints at most ~this often (the render is what
 # costs); updates between paints only touch the task state, so the bar stays
-# smooth without paying a repaint per row. 0.1 s ≈ 10 paints/s, inert-
-# compatible with rich's 12.5/s auto-refresh cadence (kept below it so the
-# bar never paints faster than the seam hands snapshots to it).
+# smooth without paying a repaint per row. 0.1 s ≈ 10 paints/s, below the
+# 12.5/s auto-refresh cadence this class configures (itself inert — the bar
+# refreshes only when the adapter asks, never on a thread).
 _REFRESH_THROTTLE_S = 0.1
 
 
@@ -51,11 +51,11 @@ class _QuietConsole(Console):
 class _GuardedStream:
     """A wrapper around the stderr channel that remembers the first failure.
 
-    Every write/flush is attempted exactly once; on a BrokenPipeError or
-    OSError the channel is marked dead and stays dead — subsequent calls
-    no-op the same way (nothing retries a dead pipe). This is the bar-level
-    narrow guard: the bar must never raise, and the first failure decides
-    the outcome for the rest of the run.
+    Every write/flush is attempted exactly once; on a BrokenPipeError the
+    channel is marked dead and stays dead — subsequent calls no-op the same
+    way (nothing retries a dead pipe). Any OTHER OSError propagates fail-
+    loud, matching the #61 narrow-guard discipline: a real stderr fault is
+    not safe to swallow behind a decorative feature.
     """
 
     def __init__(self, stream: IO[str]) -> None:
@@ -173,7 +173,9 @@ class LiveProgressBar:
             self._task_id = None
 
     def close(self) -> None:
-        """Stop the bar permanently. Never raises; a dead pipe is swallowed."""
+        """Stop the bar permanently. NEVER propagates a BrokenPipeError
+        (the first dead-pipe failure already decided the outcome); any
+        OTHER error from the rendering path propagates fail-loud."""
         if self._closed:
             return
         self._closed = True

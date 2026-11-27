@@ -909,3 +909,71 @@ def test_close_after_full_iteration_is_idempotent(tmp_path: Path) -> None:
     index = read_gyb_index(db_path)
     assert [row.id for row in index] == ["aaaa"]  # normal full iteration
     index.close()  # the generator's own finally already ran — must not raise
+
+
+def test_close_releases_the_read_lock_under_a_live_writer(tmp_path: Path) -> None:
+    # the unstarted index holds a read transaction; close() releases it —
+    # pinned against a REAL writer acquiring BEGIN IMMEDIATE (timeout=0)
+    db_path = make_gyb(tmp_path / "gyb", [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+    index = read_gyb_index(db_path)
+    assert index.total == 1
+
+    writer = sqlite3.connect(str(db_path))
+    writer.execute("PRAGMA busy_timeout = 0")
+    try:
+        # while the index holds its read snapshot, the writer cannot
+        # complete a write lifecycle — the failure surfaces at COMMIT
+        # (BEGIN IMMEDIATE succeeds on a fresh connection)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("CREATE TABLE probe (i INTEGER)")
+            writer.execute("COMMIT")
+    finally:
+        writer.close()  # the failed transaction rolls back — never left dangling
+
+    index.close()  # the deterministic release — not the generator's finally
+
+    writer2 = sqlite3.connect(str(db_path))
+    writer2.execute("PRAGMA busy_timeout = 0")
+    writer2.execute("BEGIN IMMEDIATE")
+    writer2.execute("CREATE TABLE probe (i INTEGER)")
+    writer2.execute("DROP TABLE probe")
+    writer2.execute("COMMIT")
+    writer2.close()
+
+
+def test_import_gyb_closes_the_index_on_every_exit_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the finally around the stream is the entire leak fix — pin that it runs
+    # on both the normal-completion path and the abort path
+    import gmail_labeler.gyb_import as gi
+
+    closed: list[int] = []
+
+    def spy_close(self):
+        closed.append(self.total)
+        orig_close(self)
+
+    orig_close = gi.GybIndex.close
+    monkeypatch.setattr(gi.GybIndex, "close", spy_close)
+
+    import_gyb(
+        _seam_gyb(tmp_path, "a"),
+        CorpusStore(tmp_path / "corpus"),
+    )
+    assert closed == [3]  # exactly once, normal completion
+    closed.clear()
+
+    # abort path: containment guard mid-loop — _seam_gyb's first row is
+    # aaaa (absent), so an escaping filename aborts before any store write
+    gyb_b = _seam_gyb(tmp_path, "b")
+    con = sqlite3.connect(gyb_b / "msg-db.sqlite")
+    con.execute(
+        "UPDATE messages SET message_filename = '../x-escape.eml' WHERE message_num = 1"
+    )
+    con.commit()
+    con.close()
+    with pytest.raises(gi.GybImportError, match="escapes the backup root"):
+        import_gyb(gyb_b, CorpusStore(tmp_path / "corpus2"))
+    assert closed == [3]  # once, abort path too

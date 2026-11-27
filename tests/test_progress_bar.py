@@ -128,14 +128,34 @@ def test_start_swallows_broken_pipe_and_leaves_bar_closed() -> None:
     bar.close()  # never raises
 
 
-def test_determinate_and_indeterminate_bars_render() -> None:
+def test_determinate_bar_renders_the_exact_total() -> None:
     stream = FakeTTYStream()
     bar = LiveProgressBar(title="import-gyb", stream=stream, total=10)
     bar.start()
     bar.update(completed=3, total=10, summary="scanned=3/10")
+    assert bar._task_id is not None
+    task = bar._progress.tasks[bar._task_id]
+    assert task.total == 10  # honest total
+    assert task.completed == 3
     bar.close()
     out = stream.getvalue()
     assert "scanned=3/10" in out
+
+
+def test_indeterminate_bar_keeps_total_none_and_never_fakes_determinism() -> None:
+    # the Gmail seam hands no total — the bar must render indeterminate forever:
+    # completed/total stay None, no fake denominator, no task total
+    stream = FakeTTYStream()
+    bar = LiveProgressBar(title="import-gmail", stream=stream)
+    bar.start()
+    bar.update(completed=None, total=None, summary="scanned=2 written=1")
+    assert bar._task_id is not None
+    task = bar._progress.tasks[bar._task_id]
+    assert task.total is None  # honest posture
+    assert task.completed == 0  # no fabricated count
+    bar.close()
+    out = stream.getvalue()
+    assert "scanned=2 written=1" in out  # the summary rides the bar
 
 
 def test_start_after_close_is_a_noop() -> None:
@@ -143,8 +163,11 @@ def test_start_after_close_is_a_noop() -> None:
     bar = LiveProgressBar(title="t", stream=stream)
     bar.start()
     bar.close()
-    bar.start()  # already closed — not re-opened
-    assert "import-gyb" not in stream.getvalue()
+    before = len(stream.getvalue())
+    bar.start()  # already closed — not re-opened: no paint, no new state
+    assert len(stream.getvalue()) == before
+    assert bar._closed
+    assert bar._task_id is None
 
 
 def test_guarded_flush_failure_marks_dead() -> None:
@@ -185,3 +208,22 @@ def test_delegated_attributes_pass_through() -> None:
 
     guarded = pb._GuardedStream(stream)
     assert guarded.name == "<stderr>"
+
+
+def test_missing_isatty_is_a_safe_false_not_a_crash() -> None:
+    class NoIsatty:
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+
+        def write(self, s: str) -> int:
+            self.parts.append(s)
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    stream = NoIsatty()
+    bar = LiveProgressBar(title="t", stream=stream)  # type: ignore[arg-type] -- deliberate: a stderr-like object with no isatty
+    bar.start()  # never raises AttributeError from the engine path
+    bar.update(completed=None, total=None, summary="scanned=1")
+    bar.close()  # never raises

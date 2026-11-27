@@ -31,7 +31,9 @@ if TYPE_CHECKING:
         ImportOutcome,
         ProgressSnapshot,
     )
+    from .gyb_import import GybProgressSnapshot
     from .label_sync import FullResyncStats, SyncStats
+    from .progress_bar import LiveProgressBar
 
 app = typer.Typer(
     help="Strictly-local Gmail auto-labeling, trained on your own inbox.",
@@ -215,24 +217,27 @@ def make_guarded_emit() -> Callable[[str], None]:
     return emit
 
 
-def _make_progress_bar(*, progress: bool, verbose: int, json_output: bool, title: str):
+def _make_progress_bar(
+    *, progress: bool, title: str, suppress: bool = False
+) -> LiveProgressBar | None:
     """The --progress bar, or None when the bar is suppressed (silent
-    downgrade — the command runs normally). Suppressed when the stderr
-    channel is not a TTY (the same terminal detection rich renders with,
-    so the bar and the suppression check always agree); when -v/-vv
-    verbosity is active (explicit progress lines win and keep rendering);
-    or on a --json output path (none of these commands has one today —
-    the flag is wired once so a future --json command gets the suppression
-    for free). Never warns, never errors — rendering is opt-in and decorative.
+    downgrade — the command runs normally). Suppressed when the flag is
+    off; when the CALLER's suppression policy fires (an active -v/-vv level
+    is the one today — explicit progress lines win and keep rendering;
+    a future --json output path suppresses by passing suppress=True, and
+    the policy lives in this one gate so every command gets the same
+    contract); or when the stderr channel is not a TTY (the same rich
+    terminal detection the bar renders with, so the two checks always
+    agree). Never warns, never errors — rendering is opt-in and decorative.
     """
-    if not progress or verbose >= 1 or json_output:
+    if not progress or suppress:
         return None
     stream = sys.stderr  # read at call time
     from rich.console import Console
 
     if not Console(file=stream).is_terminal:
         return None
-    from .progress_bar import LiveProgressBar
+    from .progress_bar import LiveProgressBar  # lazy: default run stays rich-free
 
     bar = LiveProgressBar(title=title, stream=stream)
     bar.start()
@@ -367,10 +372,11 @@ def dataset_import_gmail(
         False,
         "--progress",
         help=(
-            "Render a live progress bar on STDERR (TTY only, default off): "
-            "one glanceable bar while the import runs. Silent downgrades — "
-            "not a TTY, an active -v/-vv level, or a --json path — run "
-            "the command unchanged (no bar, no error) (ticket #62)"
+            "Render a live progress bar on STDERR (a terminal channel; "
+            "default off): one glanceable bar while the import runs. "
+            "Silent downgrades — a non-terminal channel, an active -v/-vv "
+            "level, or a --json output path — run the command unchanged "
+            "(no bar, no error) (ticket #62)"
         ),
     ),
 ) -> None:
@@ -418,25 +424,8 @@ def dataset_import_gmail(
     # renders indeterminate for this command; _make_progress_bar supplies
     # the suppression policy (not a TTY, -v/-vv active, --json).
     bar = _make_progress_bar(
-        progress=progress, verbose=verbose, json_output=False, title="import-gmail"
+        progress=progress, suppress=verbose >= 1, title="import-gmail"
     )
-
-    def _bar_page(snap: ProgressSnapshot) -> None:
-        if bar is None:
-            return
-        # retried comes ONLY from the snapshot's derived read — never a
-        # hand-rolled merge of the caller's bootstrap retries
-        bar.update(
-            completed=None,
-            total=None,
-            summary=(
-                f"scanned={snap.scanned} written={snap.written} "
-                f"skipped_present={snap.skipped_present} "
-                f"skipped_draft_chat={snap.skipped_draft_chat} "
-                f"retried={snap.retried_total(bootstrap.retried)} "
-                f"failed={snap.failed_count}"
-            ),
-        )
 
     def _page_line(snap: ProgressSnapshot) -> None:
         _emit(
@@ -457,6 +446,23 @@ def dataset_import_gmail(
         _emit(f"import-gmail: {message_id} {outcome}")
 
     if bar is not None:
+        bar_for_callback = bar  # pyright-narrowed non-Optional capture
+
+        def _bar_page(snap: ProgressSnapshot) -> None:
+            # retried comes ONLY from the snapshot's derived read — never a
+            # hand-rolled merge of the caller's bootstrap retries
+            bar_for_callback.update(
+                completed=None,
+                total=None,
+                summary=(
+                    f"scanned={snap.scanned} written={snap.written} "
+                    f"skipped_present={snap.skipped_present} "
+                    f"skipped_draft_chat={snap.skipped_draft_chat} "
+                    f"retried={snap.retried_total(bootstrap.retried)} "
+                    f"failed={snap.failed_count}"
+                ),
+            )
+
         on_page = _bar_page
         on_message = None
     else:
@@ -537,10 +543,11 @@ def dataset_import_gyb(
         False,
         "--progress",
         help=(
-            "Render a live progress bar on STDERR (TTY only, default off): "
-            "one glanceable bar while the import runs. Silent downgrades — "
-            "not a TTY, or a --json output path — run the command unchanged "
-            "(no bar, no error) (ticket #62)"
+            "Render a live progress bar on STDERR (a terminal channel; "
+            "default off): one glanceable bar while the import runs. "
+            "Silent downgrades — a non-terminal channel, or a --json "
+            "output path — run the command unchanged (no bar, no error) "
+            "(ticket #62)"
         ),
     ),
 ) -> None:
@@ -578,33 +585,42 @@ def dataset_import_gyb(
     # only; stdout stays byte-identical. The bar is decorative, never a
     # source of counts: scanned comes from the engine's snapshots, display
     # total is min(exact msg-db row count, --max-messages).
-    bar = _make_progress_bar(
-        progress=progress, verbose=0, json_output=False, title="import-gyb"
-    )
+    bar = _make_progress_bar(progress=progress, title="import-gyb")
 
-    def _bar_row(message_id: str, snap) -> None:
-        if bar is None:
-            return
-        display_total = (
-            min(snap.total, max_messages) if max_messages is not None else snap.total
-        )
-        bar.update(
-            completed=min(snap.scanned, display_total),
-            total=display_total,
-            summary=(
-                f"scanned={snap.scanned}/{display_total} "
-                f"written={snap.written} "
-                f"skipped_present={snap.skipped_present} "
-                f"skipped_draft_chat={snap.skipped_draft_chat} "
-                f"failed={snap.failed_count}"
-            ),
-        )
+    if bar is not None:
+        bar_for_callback = bar  # pyright-narrowed non-Optional capture
 
-    def _bar_page(snap) -> None:
-        _bar_row("", snap)  # the final fire renders the same display state
+        def _render(snap: GybProgressSnapshot) -> None:
+            display_total = (
+                min(snap.total, max_messages)
+                if max_messages is not None
+                else snap.total
+            )
+            bar_for_callback.update(
+                completed=min(snap.scanned, display_total),
+                total=display_total,
+                summary=(
+                    f"scanned={snap.scanned}/{display_total} "
+                    f"written={snap.written} "
+                    f"skipped_present={snap.skipped_present} "
+                    f"skipped_draft_chat={snap.skipped_draft_chat} "
+                    f"failed={snap.failed_count}"
+                ),
+            )
 
-    on_row = _bar_row if bar is not None else None
-    on_page = _bar_page if bar is not None else None
+        def _bar_row(message_id: str, snap: GybProgressSnapshot) -> None:
+            # the id rides the callback per the seam (never the snapshot —
+            # metadata only, invariant #5); the bar owns counts
+            _render(snap)
+
+        def _bar_page(snap: GybProgressSnapshot) -> None:
+            _render(snap)  # the final fire renders the same display state
+
+        on_row = _bar_row
+        on_page = _bar_page
+    else:
+        on_row = None
+        on_page = None
     try:
         stats = import_gyb(
             root,

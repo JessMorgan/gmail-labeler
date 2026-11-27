@@ -890,3 +890,22 @@ def test_snapshot_fields_are_ints_only(tmp_path: Path) -> None:
             "total",
         ):
             assert isinstance(getattr(s, field_name), int)
+
+
+def test_close_on_unstarted_index_stops_the_stream_cleanly(tmp_path: Path) -> None:
+    # close() releases the transaction even when the stream was never started
+    # (a plain generator finally would never run for it): the index becomes
+    # inert — iterating afterwards yields nothing, never raises
+    db_path = make_gyb(tmp_path / "gyb", [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+    index = read_gyb_index(db_path)
+    assert index.total == 1  # total available without iterating
+    index.close()
+    index.close()  # idempotent
+    assert list(index) == []  # inert — never re-enters the closed connection
+
+
+def test_close_after_full_iteration_is_idempotent(tmp_path: Path) -> None:
+    db_path = make_gyb(tmp_path / "gyb", [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+    index = read_gyb_index(db_path)
+    assert [row.id for row in index] == ["aaaa"]  # normal full iteration
+    index.close()  # the generator's own finally already ran — must not raise

@@ -49,7 +49,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -193,14 +193,27 @@ class GybIndex:
     progress bar's DETERMINATE total, never a second read of the database.
     Iterating yields GybRow objects exactly as read_gyb_index always did;
     __iter__ keeps both the ``list(read_gyb_index(...))`` call sites and
-    engine for-loops working unchanged.
+    engine for-loops working unchanged. close() releases the transaction
+    deterministically — see the class body.
     """
 
     total: int
-    rows: Iterator[GybRow]
+    rows: Generator[GybRow, None, None]
+    _release: Callable[[], None]
 
     def __iter__(self) -> Iterator[GybRow]:
-        return self.rows
+        return self.rows  # generators are the only concrete stream
+
+    def close(self) -> None:
+        """Release the read transaction and the connection.
+
+        The stream's own finally only runs once the stream has STARTED
+        — an index built and dropped without iterating would otherwise
+        park the read transaction (and the msg-db lock) until GC.
+        Deterministic here; idempotent whether the stream ran or not.
+        """
+        self.rows.close()  # no-op once the stream ran or finished
+        self._release()  # idempotent — suppresses any already-closed state
 
 
 def read_gyb_index(
@@ -218,7 +231,9 @@ def read_gyb_index(
     Integrity checks (duplicate uids, the uids/messages gap) run at CALL
     time so the engine — and its progress snapshot's ``total`` — see the
     row count before the first row is consumed; the row stream itself stays
-    lazy. The connection is released in the stream's finally, never before."""
+    lazy. The connection is released both by the stream's own finally (once
+    the stream has STARTED) and deterministically by ``GybIndex.close()`` —
+    never by the caller's timeline."""
     if not db_path.is_file():
         # typed like every other unreadable backup (a DIRECTORY named
         # msg-db.sqlite says 'not a file' honestly; the CLI pre-check stays)
@@ -280,7 +295,7 @@ def read_gyb_index(
             " have no uid row (corrupt backup index)"
         )
 
-    def _gyb_rows() -> Iterator[GybRow]:
+    def _gyb_rows() -> Generator[GybRow, None, None]:
         try:
             cur = con.execute(_QUERY, (_LABEL_SEP,))
             for uid, fname, idate, labels_raw in cur:
@@ -337,7 +352,7 @@ def read_gyb_index(
         finally:
             _close_read_transaction()
 
-    return GybIndex(total=total, rows=_gyb_rows())
+    return GybIndex(total=total, rows=_gyb_rows(), _release=_close_read_transaction)
 
 
 def import_gyb(
@@ -370,6 +385,7 @@ def import_gyb(
         return stats  # explicit no-op, same boundary as the Gmail import
     db_path = gyb_root / DB_FILENAME
     root_resolved = gyb_root.resolve()
+    index: GybIndex | None = None
     try:
         # ONE read snapshot's exact row count rides every progress snapshot —
         # never a re-read of the database, never a guess. The open happens
@@ -497,4 +513,7 @@ def import_gyb(
         if e.stats is None:
             e.stats = stats  # partial state becomes visible to the CLI
         raise
+    finally:
+        if index is not None:
+            index.close()
     return stats

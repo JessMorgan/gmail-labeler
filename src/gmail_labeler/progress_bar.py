@@ -26,9 +26,10 @@ from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn
 
 # Refresh throttle — the bar paints at most ~this often (the render is what
-# costs); updates between paints only touch the task state. 10 Hz is the
-# rich auto-refresh cadence and stays well under visibly-smooth without
-# paying a repaint per row.
+# costs); updates between paints only touch the task state, so the bar stays
+# smooth without paying a repaint per row. 0.1 s ≈ 10 paints/s, inert-
+# compatible with rich's 12.5/s auto-refresh cadence (kept below it so the
+# bar never paints faster than the seam hands snapshots to it).
 _REFRESH_THROTTLE_S = 0.1
 
 
@@ -38,8 +39,8 @@ class _QuietConsole(Console):
     Rich's default ``on_broken_pipe`` runs
     ``os.dup2(os.devnull, sys.stdout.fileno())`` and raises
     ``SystemExit(1)`` — a catastrophic failure mode for an opt-in,
-    decorative stderr bar (a closed pipe would [KEYWORD_REDACTED] the whole command
-    with a wrong exit code AND clobber stdout). Silent no-op instead:
+    decorative stderr bar (a closed pipe would exit the process with a
+    wrong exit code AND clobber stdout). Silent no-op instead:
     the bar simply stops painting. stdout is never touched.
     """
 
@@ -66,7 +67,7 @@ class _GuardedStream:
             return len(s)
         try:
             return self._stream.write(s)
-        except (BrokenPipeError, OSError):
+        except BrokenPipeError:
             self.dead = True
             return len(s)
 
@@ -75,13 +76,16 @@ class _GuardedStream:
             return
         try:
             self._stream.flush()
-        except (BrokenPipeError, OSError):
+        except BrokenPipeError:
             self.dead = True
 
     def isatty(self) -> bool:
-        return self._stream.isatty()
+        isatty = getattr(self._stream, "isatty", None)
+        return bool(isatty()) if callable(isatty) else False
 
     def __getattr__(self, name: str):
+        if name == "_stream":  # recursion guard (copy/pickle path)
+            raise AttributeError(name)
         return getattr(self._stream, name)
 
 
@@ -174,5 +178,5 @@ class LiveProgressBar:
             return
         self._closed = True
         self._task_id = None
-        with contextlib.suppress(BrokenPipeError, OSError):
+        with contextlib.suppress(BrokenPipeError):
             self._progress.stop()

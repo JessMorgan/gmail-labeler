@@ -3791,3 +3791,127 @@ def test_import_gyb_progress_suppressed_when_not_a_terminal(
     assert result.exit_code == 0
     assert "scanned=1" in result.stdout
     assert result.stderr == ""
+
+
+def _gyb_three_row_fixture(tmp_path: Path) -> Path:
+    """Same shape as _gyb_fixture with 3 rows (multi-row for the clamp pin)."""
+    import sqlite3
+
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    con = sqlite3.connect(gyb / "msg-db.sqlite")
+    con.executescript(
+        "CREATE TABLE messages (message_num INTEGER PRIMARY KEY,"
+        " message_filename TEXT, message_internaldate TEXT);"
+        "CREATE TABLE labels (message_num INTEGER, label TEXT);"
+        "CREATE TABLE uids (message_num INTEGER PRIMARY KEY, uid TEXT);"
+        "INSERT INTO messages VALUES (1, '2026/7/15/aaaa.eml', '2026-07-15 10:00:00');"
+        "INSERT INTO messages VALUES (2, '2026/7/15/bbbb.eml', '2026-07-15 11:00:00');"
+        "INSERT INTO messages VALUES (3, '2026/7/15/cccc.eml', '2026-07-15 12:00:00');"
+        "INSERT INTO uids VALUES (1, 'aaaa');"
+        "INSERT INTO uids VALUES (2, 'bbbb');"
+        "INSERT INTO uids VALUES (3, 'cccc');"
+        "INSERT INTO labels VALUES (1, 'Work');"
+        "INSERT INTO labels VALUES (2, 'Work');"
+        "INSERT INTO labels VALUES (3, 'Work');"
+    )
+    con.commit()
+    con.close()
+    for uid in ("aaaa", "bbbb", "cccc"):
+        f = gyb / "2026/7/15" / f"{uid}.eml"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nhi")
+    return gyb
+
+
+def test_import_gyb_progress_bar_clamps_total_to_max_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the determinate bar's total is min(exact msg-db count, --max-messages)
+    # — the bound is a scan ceiling, never a fake denominator
+    gyb = _gyb_three_row_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gyb",
+            "--config",
+            str(cfg),
+            "--progress",
+            "--max-messages",
+            "2",
+        ],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert (
+        result.stdout == "import-gyb: scanned=2 written=2 skipped_present=0 "
+        "skipped_draft_chat=0 failed=0\n"
+    )
+    assert "scanned=2/2" in result.stderr  # exact count clamped to the bound
+    assert "scanned=2/3" not in result.stderr  # never the raw row count
+
+
+def test_import_gmail_failure_path_closes_bar_before_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the bar is transient — gone before the failure echo lands, so the last
+    # stderr line is the echo, not a stray frame
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import classify_status
+
+    fake = FakeGmailClient(
+        messages=[
+            FakeMessage(
+                id="aaa",
+                eml=b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+            )
+        ]
+    )
+    fake.fail("get_message", classify_status(401))  # mid-run auth failure
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 4
+    restore = result.stderr.rfind("\x1b[?25h")
+    echo = result.stderr.find("auth:")
+    assert restore != -1 and echo != -1 and restore < echo  # bar closed first
+    assert "auth:" in result.stderr.rstrip().splitlines()[-1]
+
+
+def test_import_gyb_failure_path_closes_bar_before_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    (gyb / "msg-db.sqlite").write_bytes(b"garbage not sqlite")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app,
+        ["dataset", "import-gyb", "--config", str(cfg), "--progress"],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 5
+    restore = result.stderr.rfind("\x1b[?25h")
+    echo = result.stderr.find("import failed")
+    assert restore != -1 and echo != -1 and restore < echo  # bar closed first
+    assert "import failed" in result.stderr.rstrip().splitlines()[-1]

@@ -20,6 +20,11 @@ from typing import Literal
 # both ingest layers — the Gmail import's ImportOutcome and the GYB import's
 # GybRowOutcome are the same four values, so a typo in a callback becomes a
 # type error instead of a silently skewed counter (review NIT).
+# Keep in sync with ImportOutcome (gmail_import) and GybRowOutcome
+# (gyb_import): the renderer deliberately does NOT import the engines (the
+# engine->renderer direction is the one that must stay clean), so this is a
+# deliberate third copy — a value added to one side must be added to all
+# three (review NIT).
 RowOutcome = Literal["written", "present", "failed", "policy_skip"]
 
 # Spinner frames (braille) for the indeterminate bar (no total).

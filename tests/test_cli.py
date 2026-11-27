@@ -3969,3 +3969,79 @@ def test_import_gmail_progress_abort_finishes_bar_before_report(
     last_line = result.stderr.strip().splitlines()[-1]
     assert last_line.startswith("  failed <page>")
     assert "\r" not in last_line  # no frame glued onto or after the report
+
+
+def test_import_gmail_progress_exception_abort_finishes_bar_before_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the exception-abort twin of the sentinel-return test above (review
+    # round 2 MINOR: that test never reached the except bodies): a mid-run
+    # GmailError goes through the EXCEPT body, where the CLI finishes the
+    # bar before the failure report — the report is the LAST stderr line,
+    # on its own line, with no bar frame glued onto or after it (a finish
+    # in the finally alone would print the report first and the bar's
+    # final frame after it).
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import GmailError
+
+    fake = FakeGmailClient(messages=[FakeMessage(id="aaa", eml=b"Subject: x\r\n\r\nb")])
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+
+    def _boom(*a: object, **kw: object) -> None:
+        raise GmailError("boom mid-run", status=400)
+
+    monkeypatch.setattr("gmail_labeler.gmail_import.import_gmail", _boom)
+    _install_tty(monkeypatch)
+    _install_progress_clock(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 5
+    assert "import failed" in result.stderr
+    assert "Traceback" not in (result.stdout + result.stderr)
+    last_line = result.stderr.strip().splitlines()[-1]
+    assert last_line.startswith("import failed")
+    assert "\r" not in last_line  # no frame glued onto or after the report
+
+
+def test_import_gyb_progress_exception_abort_finishes_bar_before_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the GYB exception-abort twin (review round 2 MINOR): the corrupt-DB
+    # pin reaches the except with bar=None (the count failed first); here
+    # the count SUCCEEDS (a valid fixture), the bar exists, and a mid-run
+    # GybImportError goes through the EXCEPT body — the bar's final frame
+    # + newline must end the bar line BEFORE the failure report, so the
+    # report is the LAST stderr line, on its own line.
+    from gmail_labeler.gyb_import import GybImportError
+
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+
+    def _boom(*a: object, **kw: object) -> None:
+        raise GybImportError("boom mid-run")
+
+    monkeypatch.setattr("gmail_labeler.gyb_import.import_gyb", _boom)
+    _install_tty(monkeypatch)
+    _install_progress_clock(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5
+    assert "import failed" in result.stderr
+    assert "Traceback" not in (result.stdout + result.stderr)
+    last_line = result.stderr.strip().splitlines()[-1]
+    assert last_line.startswith("import failed")
+    assert "\r" not in last_line  # no frame glued onto or after the report

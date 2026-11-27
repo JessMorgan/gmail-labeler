@@ -242,6 +242,17 @@ def make_guarded_raw_stderr() -> Callable[[str], None]:
     return write
 
 
+def _finish_bar(bar: ImportProgress | None) -> None:
+    """The bar's final frame + newline — the ONE home of the ordering rule
+    (review NIT): on an abort the except bodies call this BEFORE the
+    failure report (the report must start on its own line), and the finally
+    calls it after (finish is idempotent, so the second call is a no-op).
+    A no-op when the bar was never created or the channel is closed (a
+    dead pipe)."""
+    if bar is not None:
+        bar.finish()
+
+
 def _render_failures(
     failed: list[tuple[str, str]],
     *,
@@ -496,13 +507,11 @@ def dataset_import_gmail(
         # ends the bar line, so the report starts on its own line (a finish
         # in the finally alone would glue the report onto the un-terminated
         # frame and print a duplicate frame after it — review MINOR)
-        if bar is not None:
-            bar.finish()
+        _finish_bar(bar)
         typer.echo(f"auth: {e}", err=True)
         raise typer.Exit(code=_AUTH_ERROR_EXIT) from None
     except (GmailError, CorpusError) as e:
-        if bar is not None:
-            bar.finish()
+        _finish_bar(bar)
         typer.echo(f"import failed: {e}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     finally:
@@ -510,8 +519,7 @@ def dataset_import_gmail(
         # the following stderr report; a no-op if the channel is already
         # closed (a dead pipe), the bar was never created, or the except
         # already finished it (finish is idempotent)
-        if bar is not None:
-            bar.finish()
+        _finish_bar(bar)
     stats.retried += bootstrap.retried  # settings blips count too
     typer.echo(
         f"import-gmail: scanned={stats.scanned} written={stats.written} "
@@ -667,8 +675,7 @@ def dataset_import_gyb(
         # (a finish in the finally alone would glue the report onto the
         # un-terminated frame and print a duplicate frame after it — review
         # MINOR); a no-op when the count failed before the bar existed
-        if bar is not None:
-            bar.finish()
+        _finish_bar(bar)
         partial = getattr(e, "stats", None)
         state = (
             # the rejection count rides the aborted-run echo too (ticket
@@ -687,8 +694,7 @@ def dataset_import_gyb(
         # the following stderr report; a no-op if the channel is already
         # closed (a dead pipe), the bar was never created, or the except
         # already finished it (finish is idempotent)
-        if bar is not None:
-            bar.finish()
+        _finish_bar(bar)
     typer.echo(
         f"import-gyb: scanned={stats.scanned} written={stats.written} "
         f"skipped_present={stats.skipped_present} "

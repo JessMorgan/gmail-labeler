@@ -916,3 +916,45 @@ def test_gyb_raising_progress_callback_propagates(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="renderer exploded"):
         import_gyb(tmp_path, CorpusStore(tmp_path / "corpus"), on_page=_boom_page)
+
+
+def test_gyb_raising_on_row_callback_propagates(tmp_path: Path) -> None:
+    # the on_row half of the fail-loud contract (review round 2 NIT): a
+    # try/except around on_row in the loop would silently swallow operator
+    # blindness — the engine must not catch it (the on_page twin is pinned
+    # by test_gyb_raising_progress_callback_propagates)
+    make_gyb(tmp_path, [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+
+    def _boom_row(mid: str, outcome: str) -> None:
+        raise RuntimeError("row renderer exploded")
+
+    with pytest.raises(RuntimeError, match="row renderer exploded"):
+        import_gyb(tmp_path, CorpusStore(tmp_path / "corpus"), on_row=_boom_row)
+
+
+def test_open_ro_rejects_writes(tmp_path: Path) -> None:
+    # the read-only guarantee that motivates the shared _open_ro (review
+    # round 2 MINOR): a misconfigured open must never mutate someone's only
+    # backup — an INSERT through the opener must fail with the readonly
+    # error, not silently write (the mode=rwc mutant must not survive; both
+    # call sites share this one opener)
+    from gmail_labeler.gyb_import import _open_ro
+
+    make_gyb(tmp_path, [("aaaa", "2026-07-15 10:00:00", ["Work"])])
+    con = _open_ro(tmp_path / "msg-db.sqlite")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly database"):
+            con.execute("INSERT INTO labels VALUES (1, 'EVIL')")
+    finally:
+        con.close()
+    # and the write never landed: the backup is untouched
+    check = sqlite3.connect(tmp_path / "msg-db.sqlite")
+    try:
+        assert (
+            check.execute(
+                "SELECT count(*) FROM labels WHERE label = 'EVIL'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        check.close()

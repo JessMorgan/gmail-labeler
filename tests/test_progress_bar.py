@@ -77,9 +77,7 @@ def test_factory_suppression_gate_json_and_tty() -> None:
     assert _bar(rec).enabled is True
 
 
-def test_first_fire_paints_throttled_fire_writes_nothing_forces_always(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_first_fire_paints_throttled_fire_writes_nothing_forces_always() -> None:
     # throttle contract: page/walk-edge fires (force=True) always repaint;
     # a between-edges fire inside the interval window writes NOTHING (not
     # even a field update — the next paint carries the cumulative snapshot)
@@ -102,9 +100,7 @@ def test_first_fire_paints_throttled_fire_writes_nothing_forces_always(
     bar.close()
 
 
-def test_bar_never_proxies_stdio(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_bar_never_proxies_stdio() -> None:
     # review MINOR: rich Live defaults replace sys.stdout/sys.stderr for
     # the bar's lifetime — the bar must run with redirections OFF so a
     # mid-run stdout write still reaches stdout (contract #2 holds

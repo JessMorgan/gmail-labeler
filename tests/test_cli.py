@@ -4033,3 +4033,64 @@ def test_import_gyb_progress_bar_erased_before_error_echo(
     assert result.exit_code == 5
     idx = _echo_after_last_bar_write(log, "import failed:")
     assert any(kind == "bar" for kind, _ in log[:idx])
+
+
+def test_import_gmail_progress_bar_erased_before_import_failed_echo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the third close-before-echo site (review round-2 MINOR): the
+    # `import failed:` / exit-5 branch — the most common failure shape —
+    # pinned with the same shared write-order helper. A stub engine paints
+    # one page frame through the real seam, then raises the typed
+    # transport error the except branch names.
+    import gmail_labeler.cli as cli
+    from gmail_labeler.gmail_errors import GmailError
+    from gmail_labeler.gmail_import import ProgressSnapshot
+
+    def _boom_import(*args: Any, on_page: Any = None, **kw: Any) -> Any:
+        assert on_page is not None  # the bar wired the seam it owns
+        on_page(
+            ProgressSnapshot(
+                scanned=1,
+                written=1,
+                skipped_present=0,
+                skipped_draft_chat=0,
+                retried=0,
+                failed_count=0,
+            )
+        )
+        raise GmailError("store exploded mid-run")
+
+    monkeypatch.setattr("gmail_labeler.gmail_import.import_gmail", _boom_import)
+    monkeypatch.setattr(
+        cli, "_import_gmail_client", lambda cfg: _progress_fake()
+    )  # auth bootstrap runs for real against the fake
+    log = _order_log_streams(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 5
+    idx = _echo_after_last_bar_write(log, "import failed: store exploded")
+    assert any(kind == "bar" for kind, _ in log[:idx])  # frame painted first
+
+
+def test_progress_console_seam_builds_the_reraise_console() -> None:
+    # the shipping seam body (review round-2 NIT: every other test
+    # monkeypatches it): the real _progress_console returns the EPIPE
+    # re-raise subclass over stderr — the stderr-only contract, pinned at
+    # the construction site rather than only at the injected ones
+    import sys
+
+    import gmail_labeler.cli as cli
+    from gmail_labeler.progress_bar import StderrConsole
+
+    con = cli._progress_console()
+    assert isinstance(con, StderrConsole)
+    assert con.file is sys.stderr

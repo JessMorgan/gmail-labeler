@@ -52,7 +52,8 @@ lands.
 - `src/gmail_labeler/` — landed: `config`, `labels`, `corpus_record`,
   `corpus_store`, `mime_extract`, `analyze`, `attribution`, `sync_cursor`,
   `auth`, `tokens`, `gmail_client`, `gmail_errors`, `fake_gmail`,
-  `gmail_import`, `gyb_import`, `retry`, `label_sync`, `cli`. Planned
+  `gmail_import`, `gyb_import`, `retry`, `label_sync`, `progress_bar`,
+  `cli`. Planned
   (later phases): model core (`dataset` build, `thresholds`, `graduation`,
   `eval`) + `model` and `daemon` adapters.
 - `train/` — planned: fine-tune recipe (HF `Trainer`), checkpoint output

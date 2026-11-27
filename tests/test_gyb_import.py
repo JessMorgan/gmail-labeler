@@ -742,3 +742,171 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---- #62 progress callbacks: fire order, snapshot discipline, no leakage ----
+
+
+def test_on_row_fires_per_row_with_lowercased_id(tmp_path: Path) -> None:
+    from gmail_labeler.gyb_import import import_gyb
+
+    make_gyb(
+        tmp_path,
+        [
+            ("AAAA", "2026-07-15 23:48:51", ["Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["Money/Bills"]),
+        ],
+    )
+    store = CorpusStore(tmp_path / "corpus")
+    seen = []
+
+    def on_row(snap, mid):
+        seen.append((snap, mid))
+
+    stats = import_gyb(tmp_path, store, on_row=on_row)
+    # one fire per row, ids lowercased (the store key), snapshots fresh
+    assert [mid for _snap, mid in seen] == ["aaaa", "bbbb"]
+    assert stats.written == 2
+    assert all(isinstance(snap, type(seen[0][0])) for snap, _ in seen)
+    # a fresh object per fire — never the same reference twice
+    assert seen[0][0] is not seen[1][0]
+    assert seen[0][0].scanned == 1 and seen[1][0].scanned == 2
+    assert seen[0][0].total == 2 and seen[1][0].total == 2  # exact msg-db rows
+
+
+def test_snapshot_discipline_is_frozen_slots_ints_only(tmp_path: Path) -> None:
+    from gmail_labeler.gyb_import import GybProgressSnapshot, import_gyb
+
+    make_gyb(tmp_path, [("aaa", "2026-07-15 23:48:51", ["Work"])])
+    store = CorpusStore(tmp_path / "corpus")
+    snaps: list = []
+    import_gyb(tmp_path, store, on_page=lambda s: snaps.append(s))
+    assert len(snaps) == 1
+    snap = snaps[0]
+    assert isinstance(snap, GybProgressSnapshot)
+    # frozen: no attribute writes after the fact
+    import dataclasses
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snap.scanned = 999  # type: ignore[misc]
+    # slots: no __dict__ escape hatch
+    assert not hasattr(snap, "__dict__") or snap.__slots__ is not None
+    # ints-only fields, no content, no ids
+    for value in (
+        snap.scanned,
+        snap.total,
+        snap.written,
+        snap.skipped_present,
+        snap.skipped_draft_chat,
+        snap.failed_count,
+    ):
+        assert isinstance(value, int) and not isinstance(value, bool)
+    assert not hasattr(snap, "id") and not hasattr(snap, "subject")
+    assert not hasattr(snap, "body") and not hasattr(snap, "eml")
+
+
+def test_on_page_fires_on_completion_and_max_messages_bound(tmp_path: Path) -> None:
+    from gmail_labeler.gyb_import import import_gyb
+
+    rows = [(f"{n:04d}", f"2026-07-15 10:{n:02d}:00", ["Work"]) for n in range(1, 6)]
+    make_gyb(tmp_path, rows)
+    store = CorpusStore(tmp_path / "corpus")
+    pages: list = []
+    import_gyb(tmp_path, store, max_messages=3, on_page=lambda s: pages.append(s))
+    # ONE fire on the bound's early return — the final counts, never a
+    # second snapshot after the loop
+    assert len(pages) == 1
+    assert pages[0].scanned == 3
+    assert pages[0].total == 5  # exact row count, not the scanned bound
+
+    # completion fires too (the un-bounded path)
+    pages2: list = []
+    store2 = CorpusStore(tmp_path / "corpus")
+    stats = import_gyb(tmp_path, store2, on_page=lambda s: pages2.append(s))
+    assert len(pages2) == 1
+    assert pages2[0].scanned == stats.scanned == 5
+
+
+def test_on_page_silent_on_max_messages_zero_noop(tmp_path: Path) -> None:
+    from gmail_labeler.gyb_import import import_gyb
+
+    make_gyb(tmp_path, [("a", "2026-07-15 10:00:00", ["Work"])])
+    calls: list = []
+    stats = import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        max_messages=0,
+        on_page=lambda s: calls.append(s),
+        on_row=lambda s, mid: calls.append(mid),
+    )
+    assert stats.scanned == 0
+    assert calls == []  # the explicit no-op fires nothing
+
+
+def test_on_row_fires_on_present_and_rejected_rows(tmp_path: Path) -> None:
+    from gmail_labeler.gyb_import import import_gyb
+
+    # aaaa = already present (skip-present); bbbb = DRAFT row (rejected
+    # before the .eml is read — still a decisions-made row)
+    make_gyb(
+        tmp_path,
+        [
+            ("aaaa", "2026-07-15 23:48:51", ["Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["DRAFT", "Work"]),
+        ],
+    )
+    store = CorpusStore(tmp_path / "corpus")
+    import_gyb(tmp_path, store)  # first pass: aaaa written
+    store2 = CorpusStore(tmp_path / "corpus")
+    seen: list = []
+    stats = import_gyb(
+        tmp_path, store2, on_row=lambda s, mid: seen.append((mid, s.scanned))
+    )
+    assert [mid for mid, _ in seen] == ["aaaa", "bbbb"]  # one fire per row
+    assert stats.skipped_present == 1 and stats.skipped_draft_chat == 1
+
+
+def test_on_row_and_page_silent_on_integrity_abort(tmp_path: Path) -> None:
+    # uids gap: total=2, joined=1 -> the engine raises WITHOUT firing
+    import sqlite3
+
+    from gmail_labeler.gyb_import import GybImportError, import_gyb
+
+    root = tmp_path / "gyb"
+    root.mkdir()
+    db = root / "msg-db.sqlite"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE messages (message_num INTEGER PRIMARY KEY,"
+        " message_filename TEXT, message_internaldate TEXT);"
+        "CREATE TABLE labels (message_num INTEGER, label TEXT);"
+        "CREATE TABLE uids (message_num INTEGER PRIMARY KEY, uid TEXT);"
+        "INSERT INTO messages VALUES (1, '2026/7/15/a.eml', '2026-07-15 10:00:00');"
+        "INSERT INTO messages VALUES (2, '2026/7/16/b.eml', '2026-07-16 10:00:00');"
+        "INSERT INTO uids VALUES (1, 'aaa');"
+    )
+    con.commit()
+    con.close()
+    fired: list = []
+    with pytest.raises(GybImportError):
+        import_gyb(
+            root,
+            CorpusStore(tmp_path / "corpus"),
+            on_page=lambda s: fired.append(s),
+            on_row=lambda s, mid: fired.append(mid),
+        )
+    assert fired == []  # the un-primed index is never snapshotted
+
+
+def test_on_page_silent_when_index_never_primes(tmp_path: Path) -> None:
+    from gmail_labeler.gyb_import import GybImportError, import_gyb
+
+    calls: list = []
+    with pytest.raises(GybImportError):
+        import_gyb(
+            tmp_path,
+            CorpusStore(tmp_path / "corpus"),
+            on_page=lambda s: calls.append(s),
+            on_row=lambda s, mid: calls.append(mid),
+        )
+    assert calls == []  # a missing db never reaches a snapshot

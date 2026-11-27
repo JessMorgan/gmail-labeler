@@ -7,6 +7,35 @@ does not ship releases yet.
 ## Unreleased
 
 ### Added
+- `dataset import-gmail` / `import-gyb`: opt-in `--progress` renders a live
+  rich progress bar on STDERR (one transient line, the same one-scale
+  counters as the `-v` lines and the stdout summary; `retried=` for Gmail
+  via the snapshot's `retried_total` — the one retry-total merge, never a
+  hand-rolled offset). Suppressed silently — no bar, no error — when stderr
+  is not a TTY, when `-v`/`-vv` is active (explicit progress lines win),
+  or on `--json`-style output paths; stdout stays byte-identical and exit
+  codes are unchanged. The bar never writes stdout and closes permanently
+  on the first failed write (the #61 dead-pipe posture). GYB renders a
+  determinate bar (the exact msg-db row count as total); Gmail renders an
+  indeterminate one: the seam exposes no total and `resultSizeEstimate` is a
+  slop estimate we never fake. The GYB engine gains the twin optional
+  `on_page`/`on_row` callbacks of the #61 discipline (frozen, slotted,
+  ints-only snapshots; a row's id rides the callback as a separate argument,
+  never the snapshot; no callbacks from an un-primed index); the Gmail
+  engine is untouched — the bar consumes the #61 seam exactly.
+  Free-axis calls and their reasons: (1) the bar is transient and self-
+  erasing — the stdout summary remains the single final machine-parseable
+  line, so no permanent final line duplicates it (and stdout stays
+  byte-identical); (2) render cadence is a 0.1 s monotonic gate, not a
+  thread — the bar is deterministic under tests and dependency-free of
+  wall-clock jitter; (3) the stdout summary is unchanged and the bar only
+  ever writes STDERR, keeping the machine-parseable contract untouched;
+  (4) the bar is page-granular for Gmail (the seam's snapshot cadence) and
+  row-granular for GYB (its new `on_row`) — each consumes its seam exactly,
+  no invented second cadence; (5) `--progress` wraps only the import pass
+  of the `import-gmail --also-sync-labels` composite, never the sync pass;
+  (6) the reserved `as_json` clause in the suppression lattice is never
+  true today — no `--json` flag exists on these two commands.
 
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
@@ -15,8 +44,7 @@ does not ship releases yet.
   channel (never the run), the default run is byte-identical — save that,
   on the progress channel (the `-v`/`-vv` lines and this import's own
   failure list), ids print lowercased (store-key form) and a dead stderr
-  pipe costs only the echoes, never the run or its typed exit — and
-  #62's progress bar is specified to consume the same seam (ticket #61).
+  pipe costs only the echoes, never the run or its typed exit.
 - Date Provenance on the record contract (`CorpusRecord.date_provenance`):
   Gmail Import stamps server `internalDate` vs MIME `Date`-header fallback
   distinctly, GYB Import stamps its own source; pre-existing lines lacking

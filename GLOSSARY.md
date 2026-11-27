@@ -225,6 +225,17 @@ the revision is stored, not merely attempted. No message bodies cross the
 seam (Invariant 5).
 _Avoid_: "progress bar" for the seam (a bar is one consumer).
 
+**Progress Bar**:
+The Progress Seam's rendering consumer — the live, transient, single-line
+display the CLI adapter draws on STDERR when `--progress` is passed: one
+scale as the `-v` lines and the stdout summary (`scanned`/`written`/
+`skipped_*`/`failed`/`retried=` for Gmail), erased on exit, never written
+to stdout, silenced silently (not errored) whenever it cannot be shown
+(non-TTY stderr, `-v`/`-vv` active, `--json`-style output). GYB renders a
+determinate bar (the index's exact row count); Gmail renders an
+indeterminate one (the seam exposes no total).
+_Avoid_: "live progress" as the seam's name (a bar is one consumer).
+
 **Import Outcome**:
 The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),

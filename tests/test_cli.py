@@ -4,7 +4,7 @@ import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 import typer
@@ -3589,3 +3589,286 @@ def test_sync_labels_also_import_gmail_store_fault_exits_5_keeps_sync(
     cursor = store.read_cursor()
     assert cursor is not None and cursor.history_id == 500  # advance held
     assert "Traceback" not in (result.stdout + result.stderr)
+
+
+# ---- #62 opt-in live progress bar (--progress, stderr only) ----
+
+
+def _tty_stream():
+    """A stderr-like stream that reports isatty()=True (typer's CliRunner
+    captures stderr as a non-TTY, which the --progress lattice correctly
+    silences — tests patch _bar_stderr to hand the bar this fake)."""
+    import io
+
+    class _FakeTty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    return _FakeTty()
+
+
+def _broken_stream():
+    """A TTY-shaped stream whose every write dies with BrokenPipeError."""
+    import io
+
+    class _Broken(io.StringIO):
+        attempts: ClassVar[list[str]] = []
+
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, s):
+            type(self).attempts.append(str(s))
+            raise BrokenPipeError(32, "EPIPE")
+
+    return _Broken()
+
+
+def _patch_bar_stream(monkeypatch: pytest.MonkeyPatch, stream) -> None:
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_bar_stderr", lambda: stream)
+
+
+def test_import_gmail_progress_renders_bar_on_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gmail_labeler.cli as cli
+
+    stream = _tty_stream()
+    _patch_bar_stream(monkeypatch, stream)
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    # the bar renders on STDERR (stream), not stdout: the machine-parseable
+    # summary line is byte-identical to the default run
+    assert result.stdout == _PROGRESS_SUMMARY
+    output = stream.getvalue()
+    # a frame rendered on the injected TTY stream (the two page fires land
+    # inside one min_interval window — the second is throttled away, which
+    # is the throttle working; the final counts are pinned by stdout
+    # byte-identity above). The exact throttle/render behavior is pinned
+    # by the ProgressBar unit tests with an injected clock.
+    assert "import-gmail" in output
+    assert "scanned=" in output
+    assert "retried=" in output
+    assert output.strip() != ""
+
+
+def test_import_gmail_progress_suppressed_when_not_a_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CliRunner captures stderr as a non-TTY — the lattice silences the bar
+    # with no error and no side effects (byte-identical stdout, empty stderr)
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr == ""
+
+
+def test_import_gmail_progress_suppressed_by_verbose_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # -v/-vv wins over the bar: the explicit progress lines render and the
+    # bar never opens (both on the same one stderr surface)
+    import gmail_labeler.cli as cli
+
+    stream = _tty_stream()
+    _patch_bar_stream(monkeypatch, stream)
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+            "-v",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stderr.splitlines() == [
+        "import-gmail: page scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+        "import-gmail: page scanned=2 written=2 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+    ]
+    assert stream.getvalue() == ""  # the bar never opened
+    assert result.stdout == _PROGRESS_SUMMARY
+
+
+def test_import_gmail_progress_retried_is_the_merged_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the bar line must carry the SAME derived retry total as the -v lines
+    # and the stdout summary (the snapshot's retried_total merge — never a
+    # hand-rolled offset): one bootstrap blip + no in-loop retries -> 1
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import classify_status
+
+    fake = FakeGmailClient(
+        messages=[
+            FakeMessage(
+                id="aaa",
+                eml=b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+            ),
+        ],
+        page_size=1,
+    )
+    fake.fail("list_filters", classify_status(503))
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    stream = _tty_stream()
+    _patch_bar_stream(monkeypatch, stream)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "scanned=1 written=1" in stream.getvalue()
+    assert "retried=1" in stream.getvalue()
+    assert (
+        result.stdout == "import-gmail: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 retried=1 failed=0\n"
+    )
+
+
+def test_import_gmail_progress_dead_pipe_closes_permanently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a dead stderr channel during the bar closes it permanently (no
+    # re-attempts, no spam, no traceback — the #61 guarded-channel posture
+    # for the bar) and the run still completes with the typed-exit contract
+    import gmail_labeler.cli as cli
+
+    stream = _broken_stream()
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    _patch_bar_stream(monkeypatch, stream)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    # the first failure closes the channel permanently: no re-attempts
+    assert len(stream.attempts) == 1
+
+
+def test_bar_enabled_lattice(tmp_path: Path) -> None:
+    import gmail_labeler.cli as cli
+
+    class _Stream:
+        def isatty(self) -> bool:
+            return True
+
+    assert cli._bar_enabled(_Stream(), 0, as_json=False, requested=False) is False
+    assert cli._bar_enabled(_Stream(), 2, as_json=False, requested=True) is False
+    assert cli._bar_enabled(_Stream(), 0, as_json=True, requested=True) is False
+    assert cli._bar_enabled(_Stream(), 0, as_json=False, requested=True) is True
+
+    class _NotTty:
+        def isatty(self) -> bool:
+            return False
+
+    class _Raising:
+        def isatty(self) -> bool:
+            raise OSError(28, "ENOSPC")
+
+    assert cli._bar_enabled(_NotTty(), 0, as_json=False, requested=True) is False
+    # an isatty that raises is treated as not-a-TTY (fail-quiet, never a crash)
+    assert cli._bar_enabled(_Raising(), 0, as_json=False, requested=True) is False
+
+
+def test_import_gyb_progress_renders_bar_on_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    stream = _tty_stream()
+    _patch_bar_stream(monkeypatch, stream)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 0
+    assert "scanned=1 written=1" in stream.getvalue()
+    # stdout is byte-identical to the non-progress run
+    assert result.stdout == (
+        "import-gyb: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 failed=0\n"
+    )
+
+
+def test_import_gyb_progress_suppressed_when_not_a_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert result.stdout.startswith("import-gyb: scanned=1")
+
+
+def test_import_gyb_progress_abort_keeps_typed_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    (gyb / "msg-db.sqlite").write_bytes(b"garbage")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    stream = _tty_stream()
+    _patch_bar_stream(monkeypatch, stream)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5
+    assert "import failed" in result.stderr

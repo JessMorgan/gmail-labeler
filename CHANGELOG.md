@@ -8,6 +8,28 @@ does not ship releases yet.
 
 ### Added
 
+- `--progress` on `dataset import-gmail` and `dataset import-gyb` (ticket
+  #62): a live rich progress bar on STDERR, the Progress Seam's rendering
+  consumer — the engines stay I/O-free (GYB gains the #61-twin optional
+  `on_page`/`on_row` callbacks; Gmail Import consumes the landed seam
+  unchanged, retry totals merged only via `ProgressSnapshot.retried_total`).
+  Free-axis decisions: **transient** line (erased on close; the stdout
+  summary stays the single durable record, a permanent line would be a
+  second worse copy); **10 Hz throttle** on row-level renders with
+  snapshot fires always rendering (a decade-scale mailbox streams 10^5+
+  rows — a write per row would make the renderer the bottleneck);
+  **single bar, counters as columns** (label, bar, scanned/total,
+  written/present/draft_chat/failed, retried where the seam has one,
+  elapsed; the imports do one thing, a multi-task layout would decorate
+  one number); **never fake determinism** (the GYB bar is determinate from
+  the exact index count read inside the run's own transaction; the Gmail
+  bar stays indeterminate — the seam carries no total and
+  `resultSizeEstimate` is a documented rough estimate); **silent
+  downgrade** suppression (flag off, non-TTY stderr, `-v`/`-vv` active, or
+  a `--json` path: command runs normally, no bar, no error; stdout and
+  exit codes byte-identical). EPIPE closes the bar permanently (the #61
+  guarded-channel posture — via a Console subclass, since rich's default
+  broken-pipe handler hijacks stdout and exits).
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
   (`on_page`/`on_message`) that hand the CLI frozen `ProgressSnapshot`s —

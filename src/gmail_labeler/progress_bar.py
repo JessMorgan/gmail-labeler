@@ -40,11 +40,13 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-# rich.CONSOLE stays a module-level import (GuardedConsole subclasses it, and
-# typer already loads rich.console for its own help rendering); rich.PROGRESS
-# — the part that actually costs startup — is deferred into ImportBar.__init__
-# so no command pays for the bar it did not ask for (#62 review: the seam
-# module must not tax the flag-off path).
+# rich.CONSOLE stays a module-level import (GuardedConsole subclasses it,
+# so it cannot defer further); rich.PROGRESS — the half this module adds on
+# top of what a typer CLI already carries — is deferred into
+# ImportBar.__init__ so no command pays for the bar it did not ask for
+# (#62 review: the seam module must not tax the flag-off path; the cli
+# module's own import of progress_bar is likewise lazy, in the two command
+# bodies).
 from rich.console import Console
 
 if TYPE_CHECKING:
@@ -107,7 +109,7 @@ class CountSnapshot(Protocol):
 
 
 @runtime_checkable
-class DeterminateSnapshot(Protocol):
+class DeterminateSnapshot(CountSnapshot, Protocol):
     """A CountSnapshot that also carries the exact ``total`` (the GYB twin
     only). A sub-protocol rather than an optional member of CountSnapshot:
     ``isinstance`` is the typed existence test, so renaming
@@ -122,7 +124,9 @@ class DeterminateSnapshot(Protocol):
 class ImportBar:
     """One transient stderr bar for one import run.
 
-    Construction is cheap and side-effect-free; the stderr line is taken at
+    Construction has no I/O and takes no stderr (the deferred
+    ``rich.progress`` import costs ~4 ms on first construction); the
+    stderr line is taken at
     ``start()`` and given back at ``close()`` (idempotent, safe before
     start). ``console`` MUST come from ``make_stderr_console`` (or otherwise
     re-raise BrokenPipeError): rich's default Console swallows EPIPE into a
@@ -157,6 +161,7 @@ class ImportBar:
         self._label = label
         self._clock = clock
         self._interval = refresh_interval
+        self._determinate = determinate
         self._closed = False
         self._started = False
         self._last_render = float("-inf")
@@ -239,8 +244,10 @@ class ImportBar:
         self._failed = snap.failed_count
         if retried is not None:
             self._retried = retried
-        if isinstance(snap, DeterminateSnapshot):
-            # typed existence test (no getattr): see DeterminateSnapshot
+        if self._determinate and isinstance(snap, DeterminateSnapshot):
+            # BOTH gates: the constructor flag makes "never fake
+            # determinism" structural — a Gmail snapshot that someday
+            # grows a total field still cannot flip an indeterminate bar
             total = snap.total
             if total >= 0 and total != self._total:
                 self._total = total

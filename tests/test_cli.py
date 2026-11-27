@@ -3672,6 +3672,7 @@ def test_import_gmail_bar_wiring_consumes_the_seam_exactly(
     # one bootstrap blip makes the difference observable (loop retried=0,
     # merged=1): a hand-rolled offset would render retried=0
     import gmail_labeler.cli as cli
+    import gmail_labeler.progress_bar as pb
     from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
     from gmail_labeler.gmail_errors import classify_status
 
@@ -3692,7 +3693,7 @@ def test_import_gmail_bar_wiring_consumes_the_seam_exactly(
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
     spy = _SpyBar()
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(cli, "make_import_bar", _spy_factory(spy, seen))
+    monkeypatch.setattr(pb, "make_import_bar", _spy_factory(spy, seen))
     result = runner.invoke(
         app,
         [
@@ -3729,11 +3730,12 @@ def test_import_gmail_progress_silent_under_verbose_lines_win(
     # (and answers None for verbose>0), the -v page lines keep rendering
     # exactly as #61 pinned, and the bar is never started
     import gmail_labeler.cli as cli
+    import gmail_labeler.progress_bar as pb
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
     spy = _SpyBar()
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(cli, "make_import_bar", _spy_factory(spy, seen))
+    monkeypatch.setattr(pb, "make_import_bar", _spy_factory(spy, seen))
     result = runner.invoke(
         app,
         [
@@ -3764,6 +3766,7 @@ def test_import_gmail_bar_closed_on_mid_run_abort(
     # its typed exit 5
     import gmail_labeler.cli as cli
     import gmail_labeler.gmail_import as gmail_import
+    import gmail_labeler.progress_bar as pb
     from gmail_labeler.gmail_errors import GmailError
 
     def boom(*args: object, **kwargs: object) -> None:
@@ -3772,7 +3775,7 @@ def test_import_gmail_bar_closed_on_mid_run_abort(
     monkeypatch.setattr(gmail_import, "import_gmail", boom)
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
     spy = _SpyBar()
-    monkeypatch.setattr(cli, "make_import_bar", lambda **kw: spy)
+    monkeypatch.setattr(pb, "make_import_bar", lambda **kw: spy)
     result = runner.invoke(
         app,
         [
@@ -3798,6 +3801,7 @@ def test_import_gmail_dead_pipe_costs_only_the_bar(
     import io
 
     import gmail_labeler.cli as cli
+    import gmail_labeler.progress_bar as pb
     from gmail_labeler.progress_bar import make_stderr_console
 
     class _Dead(io.StringIO):
@@ -3808,7 +3812,7 @@ def test_import_gmail_dead_pipe_costs_only_the_bar(
             pass
 
     dead = _Dead()
-    real_factory = cli.make_import_bar
+    real_factory = pb.make_import_bar
 
     def factory(**kwargs: Any) -> Any:
         kwargs["console"] = make_stderr_console(
@@ -3818,7 +3822,7 @@ def test_import_gmail_dead_pipe_costs_only_the_bar(
         return real_factory(**kwargs)
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(cli, "make_import_bar", factory)
+    monkeypatch.setattr(pb, "make_import_bar", factory)
     result = runner.invoke(
         app,
         [
@@ -3844,7 +3848,7 @@ def test_import_gyb_bar_wiring_determinate(
     # the gyb twin: one tick per scanned row, the authoritative snapshot at
     # completion carrying the EXACT total, closed in the finally; the
     # factory is asked with determinate=True (the honest GYB posture)
-    import gmail_labeler.cli as cli
+    import gmail_labeler.progress_bar as pb
 
     gyb = _gyb_fixture(tmp_path)
     cfg = tmp_path / "config.toml"
@@ -3854,7 +3858,7 @@ def test_import_gyb_bar_wiring_determinate(
     )
     spy = _SpyBar()
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(cli, "make_import_bar", _spy_factory(spy, seen))
+    monkeypatch.setattr(pb, "make_import_bar", _spy_factory(spy, seen))
     result = runner.invoke(
         app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
     )

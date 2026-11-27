@@ -18,7 +18,6 @@ import typer
 
 from .attribution import SIDECAR_FILTERS, SIDECAR_LABELS, parse_attribution
 from .gmail_import import DEFAULT_QUERY
-from .progress_bar import make_import_bar
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -419,7 +418,11 @@ def dataset_import_gmail(
     # the run proceeds byte-identically (this command has no --json flag;
     # the parameter pins the rule for the day one lands). The bar guards
     # its OWN EPIPE closure (progress_bar.ImportBar, #61 precedent); the
-    # -v failure list keeps riding _emit.
+    # -v failure list keeps riding _emit. The import is lazy like the
+    # engine imports beside it: the flag-off path pays nothing for the bar
+    # (rich.progress itself defers further, into ImportBar.__init__).
+    from .progress_bar import make_import_bar
+
     bar = make_import_bar(
         flag=progress,
         label="import-gmail",
@@ -452,12 +455,13 @@ def dataset_import_gmail(
         on_message = _bar_beat
     else:
         on_message = None
-    # start INSIDE the try/finally (the gyb twin's NIT fix, mirrored):
-    # a non-EPIPE start failure still reaches close()
+    # start INSIDE the inner try: a non-EPIPE start failure (ENOSPC-class,
+    # which _guarded deliberately lets through) still reaches close() in
+    # the finally — the reviewer's raising-start probe is the mutation pin
     try:
-        if bar is not None:
-            bar.start()
         try:
+            if bar is not None:
+                bar.start()
             write_filters_snapshot(store, filters)
             write_labels_snapshot(store, id_to_name)
             stats = import_gmail(
@@ -581,6 +585,8 @@ def dataset_import_gyb(
     # (+ the --json rule, vacuous: no --json flag). The post-run NOTEs and
     # failure list keep their plain-echo posture (#61's default-posture
     # pin): the bar closed in the finally below, so nothing interleaves.
+    from .progress_bar import make_import_bar
+
     bar = make_import_bar(
         flag=progress,
         label="import-gyb",
@@ -596,13 +602,14 @@ def dataset_import_gyb(
             bar.tick()
 
         on_row = _bar_row
-    # start INSIDE the try/finally: a non-EPIPE failure inside start()
-    # (ENOSPC-class) still reaches close(), never strands a half-open
-    # Live display (fail-loud, but tidy — #62 review NIT)
+    # start INSIDE the inner try: a non-EPIPE failure inside start()
+    # (ENOSPC-class, which _guarded deliberately lets through) still
+    # reaches close() in the finally, never stranding a half-open Live
+    # display with the cursor hidden (the raising-start probe is the pin)
     try:
-        if bar is not None:
-            bar.start()
         try:
+            if bar is not None:
+                bar.start()
             stats = import_gyb(
                 root,
                 store,
@@ -616,7 +623,8 @@ def dataset_import_gyb(
         finally:
             # erase the transient line BEFORE the summary/abort echo;
             # idempotent, EPIPE-safe, and on an aborted run this is the
-            # bar's last act — the engine fired no snapshot for the raise
+            # bar's last act — the engine fires no snapshot beyond the
+            # leading one for a raise
             if bar is not None:
                 bar.close()
     except (CorpusError, GybImportError) as e:

@@ -331,3 +331,27 @@ def test_transient_line_is_erased_on_close() -> None:
     bar.close()
     assert "\x1b[2K" in buf.getvalue()  # erase-line control landed
     assert bar.closed
+
+
+def test_determinate_snapshot_protocol_gates_the_total_read() -> None:
+    # the public sub-protocol, pinned directly (it is the typed existence
+    # test AND the never-fake-determinism gate): a gyb-shaped snapshot is
+    # determinate-capable, a gmail-shaped one is not — and an
+    # indeterminate-constructed bar ignores a total even when the snapshot
+    # carries one (the flag gate: a Gmail snapshot that someday grows a
+    # resultSizeEstimate field cannot flip the bar determinate by accident)
+    from gmail_labeler.progress_bar import DeterminateSnapshot
+
+    gyb = _gyb_snap(scanned=1, total=10)
+    gmail = _gmail_snap(scanned=1)
+    assert isinstance(gyb, DeterminateSnapshot)
+    assert not isinstance(gmail, DeterminateSnapshot)
+    # (CountSnapshot stays a static-typing-only protocol: pyright checks
+    # both seam value objects against it; isinstance needs runtime_checkable,
+    # which only the total-gate requires)
+
+    buf = io.StringIO()
+    bar = _bar(buf)  # determinate=False (the Gmail posture)
+    bar.start()
+    bar.update_snapshot(gyb)  # total-bearing snapshot, indeterminate bar
+    assert "/?" in buf.getvalue() and "%" not in buf.getvalue()

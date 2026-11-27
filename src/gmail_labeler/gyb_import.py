@@ -49,7 +49,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -88,6 +88,28 @@ class GybRow:
     # NO UTC anchor exists for this row; the machine-local day is kept
     date_conflict: bool  # folder/stamp disagree by MORE than a day:
     # provenance broken (corruption, not time zones) — stamp kept, loud
+
+
+@dataclass(frozen=True, slots=True)
+class GybProgressSnapshot:
+    """Immutable count view handed to the #62 progress callbacks.
+
+    Frozen, slots, ints-only: constructed fresh at every fire, so a callback
+    can neither mutate the run's accounting nor hold a live reference into
+    it (the snapshot is a value, not a window). ``total`` is the msg-db row
+    count from the FIRST read-snapshot transaction (the same BEGIN that
+    yields the rows) — the CLI bar's determinate total, never a re-read of
+    the database. Counts ONLY — message ids ride ``on_row``'s separate
+    argument, never here — and both are metadata, never content (invariant
+    #5), so the engine stays I/O-free (CODING-STANDARDS: pure core).
+    """
+
+    scanned: int
+    written: int
+    skipped_present: int
+    skipped_draft_chat: int
+    failed_count: int
+    total: int
 
 
 @dataclass
@@ -163,9 +185,27 @@ def _keep_label(name: str, system_labels_extra: frozenset[str]) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class GybIndex:
+    """The backup's exact row count plus its row stream, from ONE read
+    transaction (the counts and the stream see the same database).
+    ``total`` is the msg-db row count this index was opened from — the CLI
+    progress bar's DETERMINATE total, never a second read of the database.
+    Iterating yields GybRow objects exactly as read_gyb_index always did;
+    __iter__ keeps both the ``list(read_gyb_index(...))`` call sites and
+    engine for-loops working unchanged.
+    """
+
+    total: int
+    rows: Iterator[GybRow]
+
+    def __iter__(self) -> Iterator[GybRow]:
+        return self.rows
+
+
 def read_gyb_index(
     db_path: Path, *, system_labels_extra: frozenset[str] = frozenset()
-) -> Iterator[GybRow]:
+) -> GybIndex:
     """Stream the backup index ordered by the RAW stamp (on non-UTC backup
     machines that ordering is the machine's local clock, and rows can
     cross corrected-day boundaries out of order — harmless: resume is
@@ -173,7 +213,12 @@ def read_gyb_index(
     opened read-only; a malformed schema is
     a loud abort, not a silent partial read. Labels are returned as a
     SORTED, DEDUPED set (byte-stable records; GYB's own storage carries no
-    meaningful label ordering, and SQLite aggregate order is arbitrary)."""
+    meaningful label ordering, and SQLite aggregate order is arbitrary).
+
+    Integrity checks (duplicate uids, the uids/messages gap) run at CALL
+    time so the engine — and its progress snapshot's ``total`` — see the
+    row count before the first row is consumed; the row stream itself stays
+    lazy. The connection is released in the stream's finally, never before."""
     if not db_path.is_file():
         # typed like every other unreadable backup (a DIRECTORY named
         # msg-db.sqlite says 'not a file' honestly; the CLI pre-check stays)
@@ -194,6 +239,12 @@ def read_gyb_index(
         raise GybImportError(
             f"database unreadable ({type(e).__name__}){hint}"
         ) from None
+
+    def _close_read_transaction() -> None:
+        with contextlib.suppress(sqlite3.Error):  # release the read snapshot
+            con.execute("COMMIT")
+        con.close()
+
     try:
         # ONE read snapshot: counts and stream must see the same database
         # (a mid-run writer commit used to fake a 'corrupt index' abort)
@@ -207,77 +258,86 @@ def read_gyb_index(
         dup_uids = con.execute(
             "SELECT COUNT(*) - COUNT(DISTINCT message_num) FROM uids"
         ).fetchone()[0]
-        if dup_uids:
-            # duplicate uid rows pass the gap check yet import one .eml
-            # under two ids
-            raise GybImportError(
-                f"uids table has {dup_uids} duplicate message_num rows"
-            )
-        # integrity is checked one direction only: ORPHAN uid rows
-        # (message_num absent from messages) are silently invisible to the
-        # INNER JOIN — harmless (nothing to import), deliberately not an
-        # abort (deepseek NIT)
-        if joined != total:
-            # index integrity: silent INNER-JOIN drops would undercount the
-            # corpus with no signal — this posture STOPS on a corrupt index
-            raise GybImportError(
-                f"uids/messages gap: {total - joined} of {total} messages"
-                " have no uid row (corrupt backup index)"
-            )
-        cur = con.execute(_QUERY, (_LABEL_SEP,))
-        for uid, fname, idate, labels_raw in cur:
-            if not isinstance(uid, str) or not isinstance(fname, str):
-                raise GybImportError("schema drift: uid/filename must be TEXT")
-            when = _parse_internaldate(idate)
-            corrected = False
-            conflict = False
-            folder = _folder_utc_date(fname)
-            unparsed = folder is None
-            if folder is not None and when.date() != folder:
-                # Zone skew between a machine-local stamp and the UTC
-                # folder is AT MOST ±1 day (|offset| < 24 h). Wider
-                # disagreement is broken provenance: correcting across it
-                # could move a record YEARS (deepseek engine pass: a 1999
-                # folder vs 2026 mail crossing the temporal split with a
-                # 'zone skew' label). Keep the stamp; make it loud below.
-                if abs((when.date() - folder).days) <= 1:
-                    when = when.replace(
-                        year=folder.year, month=folder.month, day=folder.day
-                    )
-                    corrected = True
-                else:
-                    conflict = True
-            raw_labels = (
-                labels_raw.split(_LABEL_SEP) if isinstance(labels_raw, str) else []
-            )
-            # corpus-wide exclusion (ticket #32, mirrors export's ingest
-            # layer): exact-case intersection on the RAW split tokens,
-            # BEFORE _keep_label — the row still yields; rejection happens
-            # in the import loop so scanned/skipped counts stay honest
-            excluded = bool(EXCLUDED_CORPUS_LABEL_IDS.intersection(raw_labels))
-            # label SET semantics made explicit: sorted + deduped, so the
-            # stored line is byte-stable despite SQLite's arbitrary
-            # aggregate order and any duplicate rows (deepseek MINOR)
-            labels = tuple(
-                sorted({n for n in raw_labels if _keep_label(n, system_labels_extra)})
-            )
-            yield GybRow(
-                id=uid,
-                eml_relpath=fname,
-                when=when,
-                labels=labels,
-                excluded_draft_chat=excluded,
-                date_corrected=corrected,
-                folder_unparsed=unparsed,
-                date_conflict=conflict,
-            )
     except sqlite3.Error as e:
         # corrupt file / foreign schema / locked: typed, not a raw traceback
+        _close_read_transaction()
         raise GybImportError(f"database read failed ({type(e).__name__})") from None
-    finally:
-        with contextlib.suppress(sqlite3.Error):  # release the read snapshot
-            con.execute("COMMIT")
-        con.close()
+    if dup_uids:
+        # duplicate uid rows pass the gap check yet import one .eml
+        # under two ids
+        _close_read_transaction()
+        raise GybImportError(f"uids table has {dup_uids} duplicate message_num rows")
+    # integrity is checked one direction only: ORPHAN uid rows
+    # (message_num absent from messages) are silently invisible to the
+    # INNER JOIN — harmless (nothing to import), deliberately not an
+    # abort (deepseek NIT)
+    if joined != total:
+        # index integrity: silent INNER-JOIN drops would undercount the
+        # corpus with no signal — this posture STOPS on a corrupt index
+        _close_read_transaction()
+        raise GybImportError(
+            f"uids/messages gap: {total - joined} of {total} messages"
+            " have no uid row (corrupt backup index)"
+        )
+
+    def _gyb_rows() -> Iterator[GybRow]:
+        try:
+            cur = con.execute(_QUERY, (_LABEL_SEP,))
+            for uid, fname, idate, labels_raw in cur:
+                if not isinstance(uid, str) or not isinstance(fname, str):
+                    raise GybImportError("schema drift: uid/filename must be TEXT")
+                when = _parse_internaldate(idate)
+                corrected = False
+                conflict = False
+                folder = _folder_utc_date(fname)
+                unparsed = folder is None
+                if folder is not None and when.date() != folder:
+                    # Zone skew between a machine-local stamp and the UTC
+                    # folder is AT MOST ±1 day (|offset| < 24 h). Wider
+                    # disagreement is broken provenance: correcting across it
+                    # could move a record YEARS (deepseek engine pass: a 1999
+                    # folder vs 2026 mail crossing the temporal split with a
+                    # 'zone skew' label). Keep the stamp; make it loud below.
+                    if abs((when.date() - folder).days) <= 1:
+                        when = when.replace(
+                            year=folder.year, month=folder.month, day=folder.day
+                        )
+                        corrected = True
+                    else:
+                        conflict = True
+                raw_labels = (
+                    labels_raw.split(_LABEL_SEP) if isinstance(labels_raw, str) else []
+                )
+                # corpus-wide exclusion (ticket #32, mirrors export's ingest
+                # layer): exact-case intersection on the RAW split tokens,
+                # BEFORE _keep_label — the row still yields; rejection happens
+                # in the import loop so scanned/skipped counts stay honest
+                excluded = bool(EXCLUDED_CORPUS_LABEL_IDS.intersection(raw_labels))
+                # label SET semantics made explicit: sorted + deduped, so the
+                # stored line is byte-stable despite SQLite's arbitrary
+                # aggregate order and any duplicate rows (deepseek MINOR)
+                labels = tuple(
+                    sorted(
+                        {n for n in raw_labels if _keep_label(n, system_labels_extra)}
+                    )
+                )
+                yield GybRow(
+                    id=uid,
+                    eml_relpath=fname,
+                    when=when,
+                    labels=labels,
+                    excluded_draft_chat=excluded,
+                    date_corrected=corrected,
+                    folder_unparsed=unparsed,
+                    date_conflict=conflict,
+                )
+        except sqlite3.Error as e:
+            # corrupt file / foreign schema / locked: typed, not a raw traceback
+            raise GybImportError(f"database read failed ({type(e).__name__})") from None
+        finally:
+            _close_read_transaction()
+
+    return GybIndex(total=total, rows=_gyb_rows())
 
 
 def import_gyb(
@@ -286,15 +346,54 @@ def import_gyb(
     *,
     max_messages: int | None = None,
     system_labels_extra: frozenset[str] = frozenset(),
+    on_page: Callable[[GybProgressSnapshot], None] | None = None,
+    on_row: Callable[[str, GybProgressSnapshot], None] | None = None,
 ) -> GybImportStats:
-    """Import the backup into the corpus store. Returns counts + failures."""
+    """Import the backup into the corpus store. Returns counts + failures.
+
+    Progress callbacks (#62, opt-in): ``on_row`` receives (lowercase message
+    id, fresh GybProgressSnapshot) once per row, after the row's outcome is
+    decided — the bar's per-row cadence and the seam future per-row lines
+    (a -v twin) hang off. ``on_page`` receives a fresh GybProgressSnapshot on
+    each run's final fire: normal completion, and the max_messages bound
+    (early return mid-stream, one fire before the return — mirroring #61's
+    on_page). Callbacks MUST NOT RAISE — the engine deliberately does NOT
+    catch their exceptions (fail-loud posture, mirroring the #61 seam): a
+    broken progress renderer is a defect to surface, not noise to swallow,
+    and resume is structural (the id-set cursor) so a stopped run is
+    simply re-run. Satisfying that contract is the CALLER's duty — the CLI
+    adapter closes its stderr channel permanently on the first
+    BrokenPipeError.
+    """
     stats = GybImportStats()
     if max_messages is not None and max_messages <= 0:
         return stats  # explicit no-op, same boundary as the Gmail import
     db_path = gyb_root / DB_FILENAME
     root_resolved = gyb_root.resolve()
     try:
-        for row in read_gyb_index(db_path, system_labels_extra=system_labels_extra):
+        # ONE read snapshot's exact row count rides every progress snapshot —
+        # never a re-read of the database, never a guess. The open happens
+        # INSIDE the try: an integrity abort attaches the partial counts to
+        # the raised error exactly as before the seam (a caller-side raise
+        # outside the try would drop the stats attachment).
+        index = read_gyb_index(db_path, system_labels_extra=system_labels_extra)
+
+        def _snapshot() -> GybProgressSnapshot:
+            # fresh value per fire — no mutable-state leak to callbacks
+            return GybProgressSnapshot(
+                scanned=stats.scanned,
+                written=stats.written,
+                skipped_present=stats.skipped_present,
+                skipped_draft_chat=stats.skipped_draft_chat,
+                failed_count=len(stats.failed),
+                total=index.total,
+            )
+
+        def _fire_page() -> None:
+            if on_page is not None:
+                on_page(_snapshot())
+
+        for row in index:
             stats.scanned += 1
             mid = row.id.lower()  # ids normalize to lowercase (import-gmail too)
             if store.has(mid):
@@ -372,13 +471,21 @@ def import_gyb(
                                     stats.date_conflict += 1
                             else:
                                 stats.skipped_present += 1
+            # per-row event AFTER the outcome is decided (#62); the id is
+            # normalized like the store key (skip-present/lowercase) so a
+            # future -v twin and the corpus index always agree; metadata,
+            # never content (invariant #5)
+            if on_row is not None:
+                on_row(mid, _snapshot())
             if max_messages is not None and stats.scanned >= max_messages:
                 # ONE bottom-of-loop bound covers EVERY path — present,
                 # rejected, failed, written (export.py's shape; the old
                 # per-path checks missed the two failure paths and let an
                 # all-failing prefix scan past the bound — deepseek engine
                 # pass lineage: skipped rows once bypassed it too)
+                _fire_page()  # bound return still reports final counts
                 return stats
+        _fire_page()  # normal completion: final counts, once
     except CorpusError as e:
         # store-side abort: re-surface as the typed gyb exit-5 class with
         # counts attached, so both abort paths print alike (deepseek NIT);

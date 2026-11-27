@@ -3589,3 +3589,205 @@ def test_sync_labels_also_import_gmail_store_fault_exits_5_keeps_sync(
     cursor = store.read_cursor()
     assert cursor is not None and cursor.history_id == 500  # advance held
     assert "Traceback" not in (result.stdout + result.stderr)
+
+
+# ---- #62 --progress bar (rich, stderr-only) ----
+
+
+def test_import_gmail_progress_bar_renders_and_stdout_is_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # --progress (opt-in, default off): the bar paints on STDERR and stdout
+    # stays byte-identical to the non-bar run. FORCE_COLOR forces rich's
+    # terminal detection on the runner's wrapper (production behavior is the
+    # plain isatty check).
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert "scanned=2" in result.stderr  # the live bar's final frame
+    assert "\x1b[" in result.stderr  # rich rendering, not a plain-echo line
+
+
+def test_import_gmail_progress_bar_is_off_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # default OFF pin: even on a TTY channel, no flag → no bar → stderr
+    # stays completely empty (the #61 default pin)
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        ["dataset", "import-gmail", "--config", str(_import_gmail_cfg(tmp_path))],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr == ""
+
+
+def test_import_gmail_progress_suppressed_when_not_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # not a TTY: silent downgrade — the command runs normally, no bar, no
+    # error (the #61 machine-parseable contract path)
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr == ""
+
+
+def test_import_gmail_progress_suppressed_when_verbose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # -v/-vv wins: the bar stays off, the explicit progress lines keep
+    # rendering (stderr = the pinned -v lines, nothing rich-ish)
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+            "-v",
+        ],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr.splitlines() == [
+        "import-gmail: page scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+        "import-gmail: page scanned=2 written=2 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+    ]
+    assert "\x1b[" not in result.stderr
+
+
+def test_import_gmail_progress_bar_merges_bootstrap_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the bar's retried= comes ONLY from ProgressSnapshot.retried_total()
+    # with the caller's bootstrap retries — never a hand-rolled offset
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import classify_status
+
+    fake = FakeGmailClient(
+        messages=[
+            FakeMessage(
+                id="aaa",
+                eml=b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+            )
+        ],
+        page_size=1,
+    )
+    fake.fail("list_filters", classify_status(503))  # one bootstrap blip
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert "retried=1" in result.stderr  # from retried_total(bootstrap.retried)
+    # stdout summary is byte-identical to the non-bar run's (unchanged)
+    assert (
+        result.stdout == "import-gmail: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 retried=1 failed=0\n"
+    )
+
+
+def test_import_gyb_progress_bar_renders_and_stdout_is_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app,
+        ["dataset", "import-gyb", "--config", str(cfg), "--progress"],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert (
+        result.stdout == "import-gyb: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 failed=0\n"
+    )
+    assert "scanned=1/1" in result.stderr  # bar renders the exact msg-db total
+    assert "\x1b[" in result.stderr
+
+
+def test_import_gyb_progress_bar_is_off_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app,
+        ["dataset", "import-gyb", "--config", str(cfg)],
+        env={"FORCE_COLOR": "1"},
+    )
+    assert result.exit_code == 0
+    assert "scanned=1" in result.stdout
+    assert result.stderr == ""
+
+
+def test_import_gyb_progress_suppressed_when_not_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app,
+        ["dataset", "import-gyb", "--config", str(cfg), "--progress"],
+    )
+    assert result.exit_code == 0
+    assert "scanned=1" in result.stdout
+    assert result.stderr == ""

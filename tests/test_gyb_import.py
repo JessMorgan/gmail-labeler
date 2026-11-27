@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from gmail_labeler.corpus_store import CorpusStore
-from gmail_labeler.gyb_import import import_gyb, read_gyb_index
+from gmail_labeler.gyb_import import GybProgressSnapshot, import_gyb, read_gyb_index
 from gmail_labeler.sync_cursor import SIDECAR_CURSOR
 
 
@@ -742,3 +742,151 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---- #62 progress seam (frozen snapshots, on_row/on_page) ----
+# The seam the CLI bar consumes: opt-in, frozen, ints-only, metadata only.
+# Same disciplines as the #61 Gmail seam (fresh value per fire, fail-loud
+# on callback raise, callbacks never catch).
+
+
+def _seam_gyb(tmp_path: Path, suffix: str = "") -> Path:
+    make_gyb(
+        tmp_path / f"gyb{suffix}",
+        [
+            ("aaaa", "2026-07-15 10:00:00", ["Work"]),
+            ("BBBB", "2026-07-15 11:00:00", ["Friends"]),
+            ("cccc", "2026-07-15 12:00:00", ["Work"]),
+        ],
+    )
+    return tmp_path / f"gyb{suffix}"
+
+
+def test_on_row_fires_once_per_row_with_fresh_frozen_snapshots(tmp_path: Path) -> None:
+    import dataclasses
+
+    rows: list[tuple[str, GybProgressSnapshot]] = []
+    stats = import_gyb(
+        _seam_gyb(tmp_path),
+        CorpusStore(tmp_path / "corpus"),
+        on_row=lambda mid, snap: rows.append((mid, snap)),
+    )
+    # one fire per row, ids lowercased like the store key (uppercase wire
+    # value normalized), snapshot fresh per fire
+    assert [mid for mid, _ in rows] == ["aaaa", "bbbb", "cccc"]
+    snaps = [snap for _, snap in rows]
+    assert all(isinstance(s, GybProgressSnapshot) for s in snaps)
+    assert len({id(s) for s in snaps}) == 3  # never one shared object
+    assert [s.scanned for s in snaps] == [1, 2, 3]
+    assert [s.total for s in snaps] == [3, 3, 3]
+    assert [s.written for s in snaps] == [1, 2, 3]
+    assert [s.failed_count for s in snaps] == [0, 0, 0]
+    assert stats.scanned == 3
+    for s in snaps:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            s.scanned = 999  # type: ignore[misc]
+
+
+def test_on_page_fires_once_on_completion(tmp_path: Path) -> None:
+    pages: list[GybProgressSnapshot] = []
+    stats = import_gyb(
+        _seam_gyb(tmp_path),
+        CorpusStore(tmp_path / "corpus"),
+        on_page=pages.append,
+    )
+    assert len(pages) == 1
+    final = pages[0]
+    assert (final.scanned, final.written, final.skipped_present) == (
+        stats.scanned,
+        stats.written,
+        stats.skipped_present,
+    )
+    assert final.total == 3
+    assert final.failed_count == len(stats.failed) == 0
+
+
+def test_on_page_fires_once_on_bound_early_return(tmp_path: Path) -> None:
+    pages: list[GybProgressSnapshot] = []
+    stats = import_gyb(
+        _seam_gyb(tmp_path),
+        CorpusStore(tmp_path / "corpus"),
+        max_messages=2,
+        on_page=pages.append,
+    )
+    assert len(pages) == 1
+    final = pages[0]
+    assert (final.scanned, final.failed_count) == (stats.scanned, len(stats.failed))
+    assert final.total == 3  # the exact msg-db count, never the bound
+
+
+def test_on_page_and_on_row_fire_for_failed_rows(tmp_path: Path) -> None:
+    # a failing row still reports its snapshot (bar progress parity) — a
+    # failing row is a decision, not a defect — the id and the snapshot
+    # still ride the seam
+    gyb = _seam_gyb(tmp_path)
+    (gyb / "2026/7/15/BBBB.eml").unlink()  # bbbb unreadable
+    rows: list[tuple[str, GybProgressSnapshot]] = []
+    stats = import_gyb(
+        gyb,
+        CorpusStore(tmp_path / "corpus"),
+        on_row=lambda mid, snap: rows.append((mid, snap)),
+    )
+    assert [mid for mid, _ in rows] == ["aaaa", "bbbb", "cccc"]
+    assert stats.scanned == 3 and len(stats.failed) == 1
+    assert rows[1][1].failed_count == 1
+    assert rows[0][1].failed_count == 0
+    assert rows[2][1].failed_count == 1
+
+
+def test_raising_progress_callbacks_propagate(tmp_path: Path) -> None:
+    import pytest
+
+    def boom(_mid, _snap):
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        import_gyb(
+            _seam_gyb(tmp_path, "a"),
+            CorpusStore(tmp_path / "corpus"),
+            on_row=boom,  # fail-loud: never swallowed by the engine
+        )
+
+    def boom_page(_snap):
+        raise RuntimeError("boom-page")
+
+    with pytest.raises(RuntimeError, match="boom-page"):
+        import_gyb(
+            _seam_gyb(tmp_path, "b"),
+            CorpusStore(tmp_path / "corpus"),
+            on_page=boom_page,
+        )
+
+
+def test_progress_callbacks_default_to_none() -> None:
+    # opt-in at the signature — mirrors the #61 pin
+    import inspect
+
+    from gmail_labeler.gyb_import import import_gyb
+
+    sig = inspect.signature(import_gyb)
+    assert sig.parameters["on_page"].default is None
+    assert sig.parameters["on_row"].default is None
+
+
+def test_snapshot_fields_are_ints_only(tmp_path: Path) -> None:
+    snaps: list[GybProgressSnapshot] = []
+    import_gyb(
+        _seam_gyb(tmp_path),
+        CorpusStore(tmp_path / "corpus"),
+        on_row=lambda _mid, snap: snaps.append(snap),
+    )
+    for s in snaps:
+        for field_name in (
+            "scanned",
+            "written",
+            "skipped_present",
+            "skipped_draft_chat",
+            "failed_count",
+            "total",
+        ):
+            assert isinstance(getattr(s, field_name), int)

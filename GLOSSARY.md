@@ -225,6 +225,19 @@ the revision is stored, not merely attempted. No message bodies cross the
 seam (Invariant 5).
 _Avoid_: "progress bar" for the seam (a bar is one consumer).
 
+**Progress Bar**:
+The rich live bar that renders the Progress Seam's counts to STDERR. One
+rendering consumer of the Progress Seam (never the source of counts — it
+owns display only); opt-in via `--progress`, default off, transient
+(gone before the post-run summary line), stdout untouched. Suppressed
+silently — never a warning or error — when the stderr channel is not a
+terminal, when `-v`/`-vv` verbosity is active (explicit progress lines win),
+or on a `--json` output path (no command wires that today). Decorative and
+never fakes determinism: the bar renders indeterminate where the seam carries
+counts only (Gmail), determinate where an exact total exists (GYB).
+_Avoid_: "progress bar" for the Progress Seam itself (the bar is its rendering
+consumer); "progress bar" for `-v`/`-vv` lines (those are plain text, not a bar).
+
 **Import Outcome**:
 The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),

@@ -119,14 +119,23 @@ line with `uv run ` — e.g. `uv run gmail-labeler --help` always works.)
 
 Every command takes `--config PATH`. `dataset import-gmail` takes `--query`
 (default `in:anywhere -in:spam -in:trash -in:draft`), `--max-messages` (smoke
-runs), and `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
+runs), `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
 completed page, `-vv` adds per-message outcome lines; a final line is also
 printed when the loop returns early — max-messages bound or page-fetch
-failure — while an exception abort prints nothing extra). stdout and exit
-codes are unchanged at every level: on the progress channel — the
+failure — while an exception abort prints nothing extra), and `--progress`
+(opt-in live progress bar on STDERR for long runs). `dataset import-gyb`
+also takes `--progress`. The bar renders to STDERR only — stdout stays
+byte-identical — and only when the stderr channel is a terminal; on a
+non-TTY, when an `-v`/`-vv` level is active (the explicit progress lines
+win and keep rendering), or on a hypothetical `--json` output path, the
+command runs unchanged with no bar and no error. stdout and exit codes are
+unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines and this import's own failure list — a dead stderr
 pipe costs the echoes, never the run or its typed exit, and failure-list
-ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
+ids print in store-key (lowercase) form. The bar is decorative: it
+never fakes determinism — the Gmail Import's seam carries counts only
+(no honest estimate exists), so its bar renders indeterminate, while the
+GYB Import's exact msg-db row count renders determinate. DRAFT and CHAT are deliberately
 out of the import — with Additive-only + skip-present and the append-only
 corpus, including them would be a permanent one-way door. Exclusion is
 two-layer: the query carries the documented `-in:draft` token, and the ingest

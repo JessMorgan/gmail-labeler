@@ -8,6 +8,23 @@ does not ship releases yet.
 
 ### Added
 
+- Progress bar (`--progress`) on `dataset import-gmail` and
+  `dataset import-gyb`: an opt-in rich live bar renders the Progress Seam's
+  frozen count snapshots to STDERR — rendering stays out of the engine, stdout
+  stays byte-identical (including the `--json` shapes, which have none yet).
+  Opt-in, default off; transient (gone before the post-run summary); a silent
+  downgrade — never a warning or error — on a non-TTY channel, on an active
+  `-v`/`-vv` level, or on a `--json` output path; a dead stderr pipe closes
+  only the channel, never the run. Free-axis decisions: single-task layout
+  (`description` + bar + counts summary), a 0.1 s refresh throttle, and a
+  transient bar that leaves no stderr residue after the summary. GYB renders
+  determinate (exact msg-db row count, clamped to `--max-messages`); the Gmail
+  Import renders indeterminate — the seam carries counts only and no honest
+  estimate exists, so the bar never fakes determinism. GYB gained its twin
+  seam alongside #61: `on_page`/`on_row` callbacks (frozen `GybProgressSnapshot`,
+  slots, ints-only counts, message ids riding the row callback as a separate
+  argument, constructed fresh per fire).
+
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
   (`on_page`/`on_message`) that hand the CLI frozen `ProgressSnapshot`s —
@@ -15,8 +32,9 @@ does not ship releases yet.
   channel (never the run), the default run is byte-identical — save that,
   on the progress channel (the `-v`/`-vv` lines and this import's own
   failure list), ids print lowercased (store-key form) and a dead stderr
-  pipe costs only the echoes, never the run or its typed exit — and
-  #62's progress bar is specified to consume the same seam (ticket #61).
+  pipe costs only the echoes, never the run or its typed exit. The #62 bar
+  consumes this same seam (ticket #61 — superseded the "specified to consume"
+  wording).
 - Date Provenance on the record contract (`CorpusRecord.date_provenance`):
   Gmail Import stamps server `internalDate` vs MIME `Date`-header fallback
   distinctly, GYB Import stamps its own source; pre-existing lines lacking

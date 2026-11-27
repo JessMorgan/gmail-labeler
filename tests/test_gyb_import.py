@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 from gmail_labeler.corpus_store import CorpusStore
-from gmail_labeler.gyb_import import import_gyb, read_gyb_index
+from gmail_labeler.gyb_import import (
+    GybImportError,
+    GybProgressSnapshot,
+    count_gyb_rows,
+    import_gyb,
+    read_gyb_index,
+)
 from gmail_labeler.sync_cursor import SIDECAR_CURSOR
 
 
@@ -742,3 +748,151 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---- #62 progress callbacks (on_page/on_row) + count_gyb_rows ----
+
+
+def test_on_page_fires_per_row_with_frozen_fresh_ints_only_snapshots(
+    gyb: Path, tmp_path: Path
+) -> None:
+    # the #61 seam's GYB twin: one fresh frozen snapshot per row (the backup
+    # is a single unpaginated stream, so a row IS the page). The snapshot is
+    # a value, not a window: frozen (a callback cannot mutate the run's
+    # accounting), constructed fresh at every fire (no shared live reference),
+    # ints-only, and counts-only (message ids ride on_row, never here —
+    # invariant #5). The field set is EXACTLY the counters — no ``retried``
+    # (the GYB read is one transaction with no retry loop; a zero would be a
+    # fabricated counter) and no date-quality flags (end-of-run NOTEs, not
+    # progress).
+    import dataclasses
+
+    fired: list[GybProgressSnapshot] = []
+    store = CorpusStore(tmp_path / "corpus")
+    import_gyb(gyb, store, on_page=fired.append)
+    assert len(fired) == 3  # the fixture has three rows
+    assert [s.scanned for s in fired] == [1, 2, 3]
+    assert [s.written for s in fired] == [1, 2, 3]
+    assert set(GybProgressSnapshot.__dataclass_fields__) == {
+        "scanned",
+        "written",
+        "skipped_present",
+        "skipped_draft_chat",
+        "failed_count",
+    }
+    assert all(type(v) is int for v in dataclasses.astuple(fired[2]))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        fired[0].scanned = 99  # type: ignore[misc]
+    assert fired[0] is not fired[1]  # fresh value object per fire
+
+
+def test_on_page_bound_return_is_final_fire(gyb: Path, tmp_path: Path) -> None:
+    # the max_messages bound return is the final fire: the bound row's
+    # snapshot is the last (the bound is checked bottom-of-loop, on every
+    # path, so the snapshot reflects the bound row's outcome)
+    fired: list[GybProgressSnapshot] = []
+    store = CorpusStore(tmp_path / "corpus")
+    stats = import_gyb(gyb, store, max_messages=1, on_page=fired.append)
+    assert stats.scanned == 1
+    assert len(fired) == 1
+    assert fired[0].scanned == 1
+
+
+def test_on_page_noop_fires_nothing(gyb: Path, tmp_path: Path) -> None:
+    # the max_messages <= 0 explicit no-op fires nothing (same boundary as
+    # the Gmail import)
+    fired: list[GybProgressSnapshot] = []
+    store = CorpusStore(tmp_path / "corpus")
+    import_gyb(gyb, store, max_messages=0, on_page=fired.append)
+    assert fired == []
+
+
+def test_on_row_fires_per_row_with_id_and_outcome(tmp_path: Path) -> None:
+    # on_row receives (message id, outcome) per row once the outcome is
+    # decided, from the GybRowOutcome vocabulary — one row per outcome class:
+    # written, policy_skip (DRAFT — the .eml is never read), failed (missing
+    # .eml), and present (a resume run answers skip-present first)
+    root = tmp_path / "gyb"
+    make_gyb(
+        root,
+        [
+            ("aaaa", "2026-07-15 23:48:51", ["INBOX", "Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["INBOX", "DRAFT"]),
+            ("cccc", "2026-07-17 09:00:00", ["INBOX", "Money"]),
+        ],
+    )
+    (root / "2026/7/15" / "cccc.eml").unlink()  # unreadable -> failed
+    store = CorpusStore(tmp_path / "corpus")
+    rows: list[tuple[str, str]] = []
+
+    def on_row(mid: str, outcome: str) -> None:
+        rows.append((mid, outcome))
+
+    import_gyb(root, store, on_row=on_row)
+    assert rows == [
+        ("aaaa", "written"),
+        ("bbbb", "policy_skip"),
+        ("cccc", "failed"),
+    ]
+    # resume: aaaa is now present (skip-present wins); bbbb/cccc repeat
+    # their verdicts (policy_skip is not stored, failed is not durable)
+    rows.clear()
+    import_gyb(root, store, on_row=on_row)
+    assert rows == [
+        ("aaaa", "present"),
+        ("bbbb", "policy_skip"),
+        ("cccc", "failed"),
+    ]
+
+
+def test_raising_callback_propagates_not_swallowed(gyb: Path, tmp_path: Path) -> None:
+    # the engine deliberately does NOT catch the callbacks' exceptions
+    # (fail-loud posture, mirroring #61): a broken progress renderer is a
+    # defect to surface, not noise to swallow. The first row is durable
+    # before the fire, so a re-run is safe (resume is structural — the
+    # id-set cursor): the stopped run is simply re-run.
+    store = CorpusStore(tmp_path / "corpus")
+
+    def boom(_snap: GybProgressSnapshot) -> None:
+        raise RuntimeError("renderer defect")
+
+    with pytest.raises(RuntimeError, match="renderer defect"):
+        import_gyb(gyb, store, on_page=boom)
+    stats = import_gyb(gyb, store)  # re-run: row 1 is now present
+    assert stats.scanned == 3
+    assert stats.skipped_present == 1  # row 1 (aaaa) was durable before the fire
+    assert stats.written == 2  # rows 2-3 import on the re-run
+
+
+def test_count_gyb_rows_counts_exact(tmp_path: Path) -> None:
+    root = tmp_path / "gyb"
+    make_gyb(
+        root,
+        [
+            ("aaaa", "2026-07-15 23:48:51", ["INBOX", "Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["INBOX", "Money"]),
+        ],
+    )
+    assert count_gyb_rows(root / "msg-db.sqlite") == 2
+
+
+def test_count_gyb_rows_is_read_only(tmp_path: Path) -> None:
+    # the backup is never mutated: the count is a read-only pre-query
+    root = tmp_path / "gyb"
+    make_gyb(root, [("aaaa", "2026-07-15 23:48:51", ["INBOX", "Work"])])
+    db = root / "msg-db.sqlite"
+    before = db.read_bytes()
+    count_gyb_rows(db)
+    assert db.read_bytes() == before
+
+
+def test_count_gyb_rows_missing_db_is_typed(tmp_path: Path) -> None:
+    with pytest.raises(GybImportError, match="missing"):
+        count_gyb_rows(tmp_path / "nope.sqlite")
+
+
+def test_count_gyb_rows_corrupt_db_is_typed(tmp_path: Path) -> None:
+    db = tmp_path / "msg-db.sqlite"
+    db.write_bytes(b"garbage not sqlite")
+    with pytest.raises(GybImportError):
+        count_gyb_rows(db)

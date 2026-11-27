@@ -17,6 +17,35 @@ does not ship releases yet.
   failure list), ids print lowercased (store-key form) and a dead stderr
   pipe costs only the echoes, never the run or its typed exit — and
   #62's progress bar is specified to consume the same seam (ticket #61).
+- `dataset import-gmail` / `dataset import-gyb` `--progress`: an opt-in
+  live progress bar on STDERR (the Progress Bar — a rendering consumer of
+  the #61 Progress Seam), default off, CLI-only, no config key.
+  import-gmail consumes the seam's frozen `ProgressSnapshot`s (the bar's
+  retried column reads the snapshot's derived
+  `retried_total(bootstrap_retried)` — the one merge, never a hand-rolled
+  offset); the GYB engine gains the twin seam (`on_page` hands a fresh
+  frozen `GybProgressSnapshot` per row — the backup is a single
+  unpaginated stream, so a row IS the page; `on_row` hands the message id
+  + `GybRowOutcome` verdict, metadata only, never content — invariant #5).
+  Suppression is a silent downgrade (no bar, no error): not-a-TTY stderr,
+  `-v`/`-vv` active, or a `--json` path. The bar is transient (cleared on
+  completion, so the stdout summary is the final word) and the default run
+  is byte-identical; a dead stderr pipe closes only the bar's channel,
+  never the run or its typed exit. Free-axis decisions: the Gmail bar is
+  indeterminate (`resultSizeEstimate` is known-slop and is not used as a
+  total); the GYB bar is determinate (`count_gyb_rows` — the exact
+  `msg-db` row count, a cheap read-only pre-query done only when the bar
+  is enabled); the GYB snapshot has no `retried` field (the GYB read is
+  one transaction with no retry loop — a zero would be a fabricated
+  counter); callbacks must not raise and the engine deliberately does NOT
+  catch their exceptions (fail-loud; resume is structural, so a stopped run
+  is re-run) — satisfying that contract is the adapter's duty (the bar's
+  stderr channel closes permanently on the first `BrokenPipeError`, the
+  #61 guard applied to the bar's write site, and any other write error
+  propagates fail-loud); `finish()` is cleanup (called in a `finally`) and
+  must never mask the run's typed outcome, so a failing non-broken-pipe
+  stderr swallows the final clear and marks the channel closed instead of
+  raising over the run (ticket #62).
 - Date Provenance on the record contract (`CorpusRecord.date_provenance`):
   Gmail Import stamps server `internalDate` vs MIME `Date`-header fallback
   distinctly, GYB Import stamps its own source; pre-existing lines lacking

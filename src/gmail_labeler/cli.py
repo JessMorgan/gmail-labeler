@@ -11,6 +11,7 @@ yet" from "typo" — and never silently succeed.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
         ImportOutcome,
         ProgressSnapshot,
     )
+    from .gyb_import import GybProgressSnapshot
     from .label_sync import FullResyncStats, SyncStats
 
 app = typer.Typer(
@@ -238,6 +240,23 @@ def _render_failures(
         emit_line(f"  ... and {len(failed) - 20} more")
 
 
+def _progress_bar_enabled(progress: bool, verbose: int) -> bool:
+    """The #62 suppression decision — a SILENT DOWNGRADE (the command runs
+    normally, no bar, no error) when any of these hold: ``--progress`` is
+    not set; ``-v``/``-vv`` is active (the explicit progress lines win and
+    keep rendering — the bar would double-print them); or stderr is not a
+    TTY (a pipe/redirect has no terminal to draw a live bar on). A ``--json``
+    output path suppresses it too — vacuous for the import commands today
+    (they have no ``--json`` flag) but structured so a future ``--json``
+    path suppresses the bar without a second change. When enabled, the bar
+    renders to stderr only; stdout stays byte-identical."""
+    if not progress:
+        return False
+    if verbose > 0:
+        return False  # -v/-vv lines win over the bar
+    return sys.stderr.isatty()
+
+
 def _import_gmail_client(config: Config) -> GmailClient:
     """Client factory seam: tests inject FakeGmailClient here."""
     from .auth import credentials as build_credentials
@@ -338,6 +357,18 @@ def dataset_import_gmail(
             "unchanged at every level (ticket #61)"
         ),
     ),
+    progress: bool = typer.Option(
+        False,
+        "--progress",
+        help=(
+            "Render a live progress bar on STDERR (ticket #62): an "
+            "indeterminate bar (the Gmail resultSizeEstimate is not a "
+            "reliable total, so none is faked) with written/skipped/retried/"
+            "failed counters, fed by the same engine callbacks as -v/-vv. "
+            "Opt-in; silently downgrades to no bar when stderr is not a "
+            "TTY or -v/-vv is active. stdout and exit codes are unchanged"
+        ),
+    ),
 ) -> None:
     """Import labeled mail from the Gmail API into the corpus.
 
@@ -395,26 +426,59 @@ def dataset_import_gmail(
     def _message_line(message_id: str, outcome: ImportOutcome) -> None:
         _emit(f"import-gmail: {message_id} {outcome}")
 
-    on_page = _page_line if verbose >= 1 else None
+    # Opt-in live bar (#62): the engine hands the SAME frozen
+    # ProgressSnapshots the -v lines consume; the bar is a second consumer
+    # of the seam, mutually exclusive with -v/-vv (suppression in
+    # _progress_bar_enabled). Indeterminate: the Gmail resultSizeEstimate
+    # is known-slop, so no total is faked. The bar's retried column reads
+    # the snapshot's DERIVED retried_total with the caller's bootstrap
+    # retries — the ONE merge, never a hand-rolled offset (contract #62.4).
+    # finish() runs in the finally so a dead pipe or a typed abort still
+    # clears the bar before the summary/failure list or the typed exit.
+    bar = None
+    if _progress_bar_enabled(progress, verbose):
+        from .progress_bar import ImportBar
+
+        bar = ImportBar(title="import-gmail", total=None)
+
+    def _bar_page(snap: ProgressSnapshot) -> None:
+        # unreachable safety net (survives -O, unlike an assert): _bar_page
+        # is wired to on_page only when the bar is enabled, so bar is
+        # non-None here; the guard narrows the type for pyright.
+        if bar is None:
+            return
+        bar.update(
+            completed=snap.scanned,
+            written=snap.written,
+            skipped=snap.skipped_present + snap.skipped_draft_chat,
+            failed=snap.failed_count,
+            retried=snap.retried_total(bootstrap.retried),
+        )
+
+    on_page = _page_line if verbose >= 1 else (_bar_page if bar is not None else None)
     on_message = _message_line if verbose >= 2 else None
     try:
-        write_filters_snapshot(store, filters)
-        write_labels_snapshot(store, id_to_name)
-        stats = import_gmail(
-            client,
-            store,
-            id_to_name=id_to_name,
-            query=query,
-            max_messages=max_messages,
-            on_page=on_page,
-            on_message=on_message,
-        )
-    except GmailAuthError as e:  # revoked token mid-run: the fix is human
-        typer.echo(f"auth: {e}", err=True)
-        raise typer.Exit(code=_AUTH_ERROR_EXIT) from None
-    except (GmailError, CorpusError) as e:
-        typer.echo(f"import failed: {e}", err=True)
-        raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+        try:
+            write_filters_snapshot(store, filters)
+            write_labels_snapshot(store, id_to_name)
+            stats = import_gmail(
+                client,
+                store,
+                id_to_name=id_to_name,
+                query=query,
+                max_messages=max_messages,
+                on_page=on_page,
+                on_message=on_message,
+            )
+        except GmailAuthError as e:  # revoked token mid-run: the fix is human
+            typer.echo(f"auth: {e}", err=True)
+            raise typer.Exit(code=_AUTH_ERROR_EXIT) from None
+        except (GmailError, CorpusError) as e:
+            typer.echo(f"import failed: {e}", err=True)
+            raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+    finally:
+        if bar is not None:
+            bar.finish()
     stats.retried += bootstrap.retried  # settings blips count too
     typer.echo(
         f"import-gmail: scanned={stats.scanned} written={stats.written} "
@@ -461,6 +525,18 @@ def dataset_import_gyb(
             "tokens alone"
         ),
     ),
+    progress: bool = typer.Option(
+        False,
+        "--progress",
+        help=(
+            "Render a live progress bar on STDERR (ticket #62): a "
+            "DETERMINATE bar (the msg-db row count is exact, so the total "
+            "is real, never faked) with written/skipped/failed counters, "
+            "fed by the engine's on_page callback (one snapshot per row). "
+            "Opt-in; silently downgrades to no bar when stderr is not a "
+            "TTY. stdout and exit codes are unchanged"
+        ),
+    ),
 ) -> None:
     """Import a Got Your Back backup directory into the corpus.
 
@@ -492,34 +568,75 @@ def dataset_import_gyb(
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     store = CorpusStore(cfg.corpus.dir)
     _dataset_store_modes(store)
+    # Opt-in live bar (#62): DETERMINATE — the msg-db row count is exact,
+    # so the total is real (never faked indeterminate, the mirror of
+    # import-gmail's indeterminate bar). The count is a cheap read-only
+    # pre-query, done only when the bar is enabled (no cost on the default
+    # run). on_page fires per row (the backup has no pages), giving the bar
+    # a smooth per-row cadence; on_row is the engine's per-row event,
+    # available for a future -vv (unwired today — import-gyb has no -v).
+    bar = None
+    bar_page: Callable[[GybProgressSnapshot], None] | None = None
+    if _progress_bar_enabled(progress, 0):
+        from .gyb_import import count_gyb_rows
+        from .progress_bar import ImportBar
+
+        try:
+            total = count_gyb_rows(root / DB_FILENAME)
+        except GybImportError as e:
+            # the same typed exit-5 posture as the import below: a corrupt
+            # or unreadable index is a loud stop, never a silent partial
+            typer.echo(f"import failed: {e}", err=True)
+            raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+        bar = ImportBar(title="import-gyb", total=total)
+
+        def _bar_page(snap: GybProgressSnapshot) -> None:
+            # unreachable safety net (survives -O, unlike an assert):
+            # _bar_page is wired to on_page only when the bar is enabled,
+            # so bar is non-None here; the guard narrows the type for pyright.
+            if bar is None:
+                return
+            bar.update(
+                completed=snap.scanned,
+                written=snap.written,
+                skipped=snap.skipped_present + snap.skipped_draft_chat,
+                failed=snap.failed_count,
+            )
+
+        bar_page = _bar_page
     try:
-        stats = import_gyb(
-            root,
-            store,
-            max_messages=max_messages,
-            system_labels_extra=frozenset(
-                part.strip() for part in system_labels.split(",") if part.strip()
-            ),
-        )
-    except (CorpusError, GybImportError) as e:
-        # GybImportError: corrupt DB, foreign schema, locked file, index
-        # gap, escaping filename, date drift — a loud whole-run stop,
-        # never a silent partial import. Anything else (plain ValueError
-        # etc.) is a REAL defect and must surface as one, not be laundered
-        # into an operator message.
-        partial = getattr(e, "stats", None)
-        state = (
-            # the rejection count rides the aborted-run echo too (ticket
-            # #32): rows rejected BEFORE the stop must not vanish from the
-            # operator's accounting
-            f" — {partial.written} record(s) durably imported so far are "
-            f"kept (skipped_draft_chat={partial.skipped_draft_chat}); "
-            "re-running resumes"
-            if partial is not None
-            else " — records durably imported so far are kept; re-running resumes"
-        )
-        typer.echo(f"import failed: {e}{state}", err=True)
-        raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+        try:
+            stats = import_gyb(
+                root,
+                store,
+                max_messages=max_messages,
+                system_labels_extra=frozenset(
+                    part.strip() for part in system_labels.split(",") if part.strip()
+                ),
+                on_page=bar_page,
+            )
+        except (CorpusError, GybImportError) as e:
+            # GybImportError: corrupt DB, foreign schema, locked file, index
+            # gap, escaping filename, date drift — a loud whole-run stop,
+            # never a silent partial import. Anything else (plain ValueError
+            # etc.) is a REAL defect and must surface as one, not be laundered
+            # into an operator message.
+            partial = getattr(e, "stats", None)
+            state = (
+                # the rejection count rides the aborted-run echo too (ticket
+                # #32): rows rejected BEFORE the stop must not vanish from the
+                # operator's accounting
+                f" — {partial.written} record(s) durably imported so far are "
+                f"kept (skipped_draft_chat={partial.skipped_draft_chat}); "
+                "re-running resumes"
+                if partial is not None
+                else " — records durably imported so far are kept; re-running resumes"
+            )
+            typer.echo(f"import failed: {e}{state}", err=True)
+            raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+    finally:
+        if bar is not None:
+            bar.finish()
     typer.echo(
         f"import-gyb: scanned={stats.scanned} written={stats.written} "
         f"skipped_present={stats.skipped_present} "

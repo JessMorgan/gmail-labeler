@@ -742,3 +742,218 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---- #62 progress callbacks (the seam's twin: engine on_page/on_row) ----
+# Same discipline as the Gmail Import's #61 seam: the engine stays
+# I/O-free and hands frozen count-snapshots to callbacks; the id rides
+# on_row's separate argument (invariant #5); a raising callback
+# propagates (fail-loud). #62's bar consumes this seam.
+
+
+def test_import_gyb_progress_callbacks_default_to_none(tmp_path: Path) -> None:
+    # opt-in AT THE SIGNATURE (#61 precedent): a non-None default would
+    # wire a renderer into every caller without asking. Companion: a
+    # callback-free call behaves exactly as before the seam.
+    import inspect
+
+    from gmail_labeler.corpus_store import CorpusStore
+    from gmail_labeler.gyb_import import import_gyb
+
+    sig = inspect.signature(import_gyb)
+    assert sig.parameters["on_page"].default is None
+    assert sig.parameters["on_row"].default is None
+
+    make_gyb(
+        tmp_path / "gyb",
+        [("aaaa", "2026-07-15 10:00:00", ["INBOX", "Work"])],
+    )
+    store = CorpusStore(tmp_path / "corpus")
+    stats = import_gyb(tmp_path / "gyb", store)
+    assert stats.scanned == 1 and stats.written == 1
+
+
+def test_on_row_fires_per_row_with_fresh_frozen_int_only_snapshots(
+    tmp_path: Path,
+) -> None:
+    # one fixture row per outcome class (written / policy-skip /
+    # failed): on_row fires per row IN ORDER, once the outcome is
+    # decided; the snapshot is a FRESH frozen slots ints-only object
+    # per fire — no shared live reference, and the id is NEVER in the
+    # snapshot (it rides the separate argument, invariant #5).
+    import dataclasses
+
+    from gmail_labeler.corpus_store import CorpusStore
+    from gmail_labeler.gyb_import import GybProgressSnapshot, import_gyb
+
+    make_gyb(
+        tmp_path / "gyb",
+        [
+            ("AAAA", "2026-07-15 10:00:00", ["INBOX", "Work"]),  # uppercase:
+            # the event must carry the normalized (store-key) id
+            ("bbbb", "2026-07-16 10:00:00", ["DRAFT"]),
+            ("cccc", "2026-07-17 10:00:00", ["Friends"]),
+        ],
+    )
+    (tmp_path / "gyb" / "2026/7/15" / "cccc.eml").unlink()  # -> failed row
+    store = CorpusStore(tmp_path / "corpus")
+    events: list[tuple[str, GybProgressSnapshot]] = []
+    stats = import_gyb(
+        tmp_path / "gyb",
+        store,
+        on_row=lambda mid, snap: events.append((mid, snap)),
+    )
+    assert [mid for mid, _ in events] == ["aaaa", "bbbb", "cccc"]
+    snaps = [snap for _, snap in events]
+    assert len({id(s) for s in snaps}) == 3  # fresh object per fire
+    s0 = snaps[0]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        s0.scanned = 99  # type: ignore[misc]  # frozen: no mutation
+    assert hasattr(type(s0), "__slots__")
+    assert not hasattr(s0, "__dict__")
+    # ints-only, no id field: the field set is exactly the counts
+    assert [f.name for f in dataclasses.fields(s0)] == [
+        "scanned",
+        "written",
+        "skipped_present",
+        "skipped_draft_chat",
+        "failed_count",
+    ]
+    assert all(isinstance(v, int) for s in snaps for v in dataclasses.astuple(s))
+    # exact, monotonic counts at each fire
+    assert (snaps[0].scanned, snaps[0].written, snaps[0].failed_count) == (1, 1, 0)
+    assert (snaps[1].scanned, snaps[1].skipped_draft_chat, snaps[1].written) == (
+        2,
+        1,
+        1,
+    )
+    assert (snaps[2].scanned, snaps[2].failed_count) == (3, 1)
+    assert stats.scanned == 3 and stats.written == 1
+    assert stats.skipped_draft_chat == 1 and len(stats.failed) == 1
+
+
+def test_on_page_fires_at_stream_end_and_bound_return(tmp_path: Path) -> None:
+    # the whole index is ONE page: the natural stream end fires exactly
+    # one snapshot; the max_messages bound's early return fires too
+    # (#61's "every early-return path still reports final counts"),
+    # none after.
+    from gmail_labeler.corpus_store import CorpusStore
+    from gmail_labeler.gyb_import import GybProgressSnapshot, import_gyb
+
+    make_gyb(
+        tmp_path / "gyb",
+        [
+            (f"{n:04x}", f"2026-07-15 {n:02d}:00:00", ["INBOX", "Work"])
+            for n in range(1, 6)
+        ],
+    )
+    store = CorpusStore(tmp_path / "corpus")
+    snaps: list[GybProgressSnapshot] = []
+    stats = import_gyb(tmp_path / "gyb", store, on_page=snaps.append)
+    assert len(snaps) == 1
+    final = snaps[0]
+    assert (
+        final.scanned,
+        final.written,
+        final.skipped_present,
+        final.skipped_draft_chat,
+        final.failed_count,
+    ) == (
+        stats.scanned,
+        stats.written,
+        stats.skipped_present,
+        stats.skipped_draft_chat,
+        len(stats.failed),
+    )
+    # bound run (resume: all rows present): one fire AT the bound,
+    # final counts, none after
+    snaps2: list[GybProgressSnapshot] = []
+    stats2 = import_gyb(tmp_path / "gyb", store, max_messages=3, on_page=snaps2.append)
+    assert len(snaps2) == 1
+    assert snaps2[0].scanned == stats2.scanned == 3
+    assert snaps2[0].skipped_present == 3
+
+
+def test_noop_fires_nothing(tmp_path: Path) -> None:
+    # the max_messages <= 0 no-op fires nothing (#61's boundary twin)
+    from gmail_labeler.corpus_store import CorpusStore
+    from gmail_labeler.gyb_import import import_gyb
+
+    make_gyb(
+        tmp_path / "gyb",
+        [("aaaa", "2026-07-15 10:00:00", ["INBOX", "Work"])],
+    )
+    store = CorpusStore(tmp_path / "corpus")
+    fired: list[object] = []
+    import_gyb(
+        tmp_path / "gyb",
+        store,
+        max_messages=0,
+        on_page=fired.append,
+        on_row=lambda mid, snap: fired.append((mid, snap)),
+    )
+    assert fired == []
+
+
+def test_raising_progress_callbacks_propagate(tmp_path: Path) -> None:
+    # fail-loud posture (#61 mirror): a broken renderer is a defect to
+    # surface, not noise to swallow — the engine does NOT catch either
+    # callback's exceptions.
+    from gmail_labeler.corpus_store import CorpusStore
+    from gmail_labeler.gyb_import import import_gyb
+
+    make_gyb(
+        tmp_path / "gyb",
+        [("aaaa", "2026-07-15 10:00:00", ["INBOX", "Work"])],
+    )
+    store = CorpusStore(tmp_path / "corpus")
+
+    def boom_row(_mid: str, _snap: object) -> None:
+        raise RuntimeError("renderer defect (row)")
+
+    with pytest.raises(RuntimeError, match="row"):
+        import_gyb(tmp_path / "gyb", store, on_row=boom_row)
+
+    def boom_page(_snap: object) -> None:
+        raise RuntimeError("renderer defect (page)")
+
+    with pytest.raises(RuntimeError, match="page"):
+        import_gyb(tmp_path / "gyb", store, on_page=boom_page)
+
+
+def test_abort_fires_no_page_and_only_decided_rows(tmp_path: Path) -> None:
+    # an aborted run (escape abort) raises WITHOUT firing on_page — the
+    # exception is the report; on_row fired only for the rows whose
+    # outcome was decided BEFORE the abort (the escaping row's outcome
+    # IS the abort).
+    import sqlite3
+
+    from gmail_labeler.corpus_store import CorpusStore
+    from gmail_labeler.gyb_import import (
+        GybImportError,
+        GybProgressSnapshot,
+        import_gyb,
+    )
+
+    gyb = tmp_path / "gyb"
+    make_gyb(
+        gyb,
+        [("aaaa", "2026-07-15 10:00:00", ["INBOX", "Work"])],
+    )
+    con = sqlite3.connect(gyb / "msg-db.sqlite")
+    con.execute("INSERT INTO messages VALUES (2, '../evil.eml', '2026-07-17 10:00:00')")
+    con.execute("INSERT INTO uids VALUES (2, 'evil')")
+    con.commit()
+    con.close()
+    store = CorpusStore(tmp_path / "corpus")
+    rows_fired: list[str] = []
+    pages_fired: list[GybProgressSnapshot] = []
+    with pytest.raises(GybImportError, match="escapes the backup root"):
+        import_gyb(
+            tmp_path / "gyb",
+            store,
+            on_page=pages_fired.append,
+            on_row=lambda mid, _snap: rows_fired.append(mid),
+        )
+    assert pages_fired == []
+    assert rows_fired == ["aaaa"]

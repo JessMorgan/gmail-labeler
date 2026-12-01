@@ -230,3 +230,21 @@ The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),
 *Policy Skip* (excluded at ingest by policy, e.g. draft/chat traffic),
 *Failed* (not durably recorded this run; reported by id).
+
+**Progress Bar**:
+The opt-in live progress bar (`--progress` on `dataset import-gmail` and
+`dataset import-gyb`): the Progress Seam's rendering consumer — one
+transient line on STDERR, refreshed from the engine's frozen count
+snapshots (the engine stays I/O-free; all rendering is the Adapter's
+duty). Renders only when stderr is a TTY and the explicit `-v`/`-vv`
+progress lines are inactive (the lines win); a silent no-op otherwise
+(command runs normally, no bar, no error; stdout and exit codes
+unchanged either way). Determinate only when the total is exact — the
+GYB msg-db row count; the Gmail side is indeterminate on purpose
+(`resultSizeEstimate` is a slop estimate and never rides the bar).
+Counts only (ints): message ids ride the callbacks' separate arguments;
+a dead stderr pipe closes the rendering permanently and costs only the
+echoes, never the run or its typed exit (ticket #62).
+_Avoid_: Progress Seam (the seam is the engine-side contract; the bar
+is one of its consumers — never call the seam a bar, or the seam a bar's
+state)

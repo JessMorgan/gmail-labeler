@@ -126,7 +126,13 @@ failure — while an exception abort prints nothing extra). stdout and exit
 codes are unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines and this import's own failure list — a dead stderr
 pipe costs the echoes, never the run or its typed exit, and failure-list
-ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
+ids print in store-key (lowercase) form. `--progress` (opt-in, ticket #62)
+renders a live single-line progress bar on STDERR fed by the same engine
+seam — indeterminate by design (Gmail's `resultSizeEstimate` is a slop
+estimate and never rides the bar), refreshed at most every 100 ms; it
+renders only when stderr is a TTY and `-v`/`-vv` are inactive (the
+explicit lines win), a silent no-op otherwise, and its final state stays
+a permanent line on stderr. DRAFT and CHAT are deliberately
 out of the import — with Additive-only + skip-present and the append-only
 corpus, including them would be a permanent one-way door. Exclusion is
 two-layer: the query carries the documented `-in:draft` token, and the ingest
@@ -157,9 +163,15 @@ when the corpus has none, seeded from the first list page before any
 message is ingested (or warns and leaves the corpus birth-eligible when no
 seed is available); import never advances an existing cursor, and
 `dataset import-gyb` never writes one. `dataset import-gyb` takes
-`--path`, `--max-messages`, and
+`--path`, `--max-messages`,
 `--system-labels` (comma-separated extras — the delimiter is a comma, so
-label names containing commas cannot be expressed via the flag); it does
+label names containing commas cannot be expressed via the flag), and
+`--progress` (opt-in, ticket #62): a live single-line DETERMINATE progress
+bar on STDERR — the backup's msg-db row count is the exact total (read by
+the CLI, so the engine stays I/O-free), refreshed at most every 100 ms;
+it renders only when stderr is a TTY, a silent no-op otherwise, and an
+aborted run shows its partial fraction, never a fake 100%;
+it does
 not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail

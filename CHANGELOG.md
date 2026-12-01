@@ -8,6 +8,47 @@ does not ship releases yet.
 
 ### Added
 
+- `dataset import-gmail --progress` and `dataset import-gyb --progress`:
+  an opt-in live progress bar on STDERR — the #61 Progress Seam's
+  rendering consumer (GLOSSARY: *Progress Bar*). The engine stays
+  I/O-free; all rendering is the CLI adapter's duty, on ONE shared
+  guarded stderr channel per run (the #61 dead-pipe semantics: the first
+  BrokenPipeError closes the rendering permanently — no repeated
+  attempts, no spam, no traceback — and a dead pipe costs only the
+  echoes, never the run or its typed exit; any other write error
+  propagates fail-loud). Suppression is a SILENT DOWNGRADE (contract):
+  non-TTY stderr, or `-v`/`-vv` active (the explicit lines win) — the
+  command runs normally, no bar, no error; stdout and exit codes are
+  byte-identical either way. `import-gyb`'s engine gains the twin
+  optional callbacks of the same #61 discipline — `on_row` (message id
+  + fresh snapshot per decided row; the id rides its own argument, never
+  the snapshot) and `on_page` (the whole index is one page: fired at
+  the natural stream end and the `max_messages` bound's early return;
+  the no-op fires nothing; an aborted run fires nothing — the exception
+  is the report). Same fail-loud contract: the engine does NOT catch
+  callback exceptions. Free-axis decisions (ticket #62): **(a) renderer** —
+  a hand-rolled synchronous single-line ANSI bar (no background refresh
+  thread, no new dependency): #61's guard ("close permanently on the
+  first BrokenPipeError") is reproducible only for a callback-driven
+  render — a threaded renderer raises on a dead pipe OUTSIDE the
+  adapter's guard and breaks the typed exit; **(b) transient vs
+  permanent** — the bar line is transient (overwritten in place via
+  `\r` + space padding, no log trail), and the final state is rendered
+  once at run end and left as a permanent line; an aborted run shows its
+  partial fraction, never a fake 100%; **(c) refresh throttle** — at
+  most one redraw per 100 ms (injectable clock; first tick renders
+  immediately, finish forces the last) so GYB's per-row `on_row` cannot
+  redraw the TTY per row; **(d) determinacy** — the import-gyb bar is
+  DETERMINATE (the exact msg-db row count, read by the adapter in one
+  read-only `COUNT(*)` so the engine stays I/O-free; unreadable/foreign
+  schema falls back to counters-only, and the engine's typed abort
+  stands) while the import-gmail bar is indeterminate on purpose (Gmail's
+  `resultSizeEstimate` is a slop estimate — no bar glyph, no percent,
+  never fake determinism); the bar's displayable retry total comes ONLY
+  from `ProgressSnapshot.retried_total()` with the caller's bootstrap
+  retries (never a hand-rolled offset); **(e) post-run summary** — the
+  bar's final state stays a permanent stderr line (the stdout summary
+  remains the machine contract). (ticket #62)
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
   (`on_page`/`on_message`) that hand the CLI frozen `ProgressSnapshot`s —

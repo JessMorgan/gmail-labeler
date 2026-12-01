@@ -3589,3 +3589,394 @@ def test_sync_labels_also_import_gmail_store_fault_exits_5_keeps_sync(
     cursor = store.read_cursor()
     assert cursor is not None and cursor.history_id == 500  # advance held
     assert "Traceback" not in (result.stdout + result.stderr)
+
+
+# ---- #62 opt-in --progress live bar (the seam's rendering consumer) ----
+# The bar is the Progress Seam's rendering consumer (GLOSSARY: Progress
+# Bar). The engine stays I/O-free; ALL rendering is this adapter's duty,
+# through the run's guarded stderr stream (a dead pipe closes the
+# channel permanently, never the run). Suppression is a SILENT DOWNGRADE
+# (no TTY / -v active): the run is normal, no bar, no error.
+
+
+def _tty_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force the #62 TTY gate on (CliRunner's captured stderr is not a
+    TTY by default; the bar is otherwise a silent no-op)."""
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_stderr_is_tty", lambda: True)
+
+
+def _boom_raw_write(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """EPIPE stand-in for the #62 bar's RAW write seam (mirrors
+    _install_boom_echo for typer.echo, but for the bar's \r-in-place
+    writes). Every raw attempt is recorded and dies with
+    BrokenPipeError; the guard under test must stop it at exactly ONE
+    (closed-forever semantics)."""
+    import gmail_labeler.cli as cli
+
+    attempts: list[str] = []
+
+    def boom(chunk: str) -> None:
+        attempts.append(chunk)
+        raise BrokenPipeError(32, "EPIPE")
+
+    monkeypatch.setattr(cli, "_write_stderr", boom)
+    return attempts
+
+
+def _last_bar_frame(stderr: str) -> str:
+    """The operator-visible frame: the bar overwrites one line in place
+    via \r, so the captured text holds every frame \r-separated and the
+    LAST one is what the operator sees (finish() leaves it permanent)."""
+    frames = [f for f in stderr.split("\r") if f.strip()]
+    return frames[-1].rstrip("\n") if frames else ""
+
+
+def _gyb_two_rows(tmp_path: Path) -> Path:
+    """_gyb_fixture extended to TWO rows (the deterministic bar needs a
+    non-trivial total)."""
+    gyb = _gyb_fixture(tmp_path)
+    (gyb / "2026/7/15" / "beef.eml").write_bytes(
+        b"Subject: y\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nsecond"
+    )
+    import sqlite3
+
+    con = sqlite3.connect(gyb / "msg-db.sqlite")
+    con.execute(
+        "INSERT INTO messages VALUES (2, '2026/7/15/beef.eml', '2026-07-16 10:00:00')"
+    )
+    con.execute("INSERT INTO uids VALUES (2, 'beef')")
+    con.execute("INSERT INTO labels VALUES (2, 'Work')")
+    con.commit()
+    con.close()
+    return gyb
+
+
+def test_import_gmail_progress_flag_suppressed_when_not_a_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SILENT DOWNGRADE pin (contract 3): --progress with a non-TTY
+    # stderr (CliRunner default) is a byte-identical run — no bar, no
+    # error, stdout unchanged, stderr empty.
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr == ""
+
+
+def test_import_gmail_progress_renders_bar_to_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # TTY on: the bar renders on STDERR; stdout and the exit code are
+    # UNCHANGED. Gmail is indeterminate by design (resultSizeEstimate is
+    # a slop estimate) — NO bar glyph, NO percent, counters only. The
+    # last frame carries the final counts.
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert "█" not in result.stderr  # never fake determinism
+    last = _last_bar_frame(result.stderr)
+    assert "import-gmail" in last
+    assert "scanned=2" in last and "written=2" in last
+
+
+def test_import_gmail_progress_suppressed_when_verbose_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # -v/-vv WIN over --progress (contract 3): the explicit progress
+    # lines render and the bar stays off — stderr is exactly the page
+    # lines, no bar frame.
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+            "-v",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stderr.splitlines() == [
+        "import-gmail: page scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+        "import-gmail: page scanned=2 written=2 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+    ]
+
+
+def test_import_gmail_progress_bar_retried_uses_snapshot_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the bar's displayable retry total comes ONLY from
+    # ProgressSnapshot.retried_total() with the caller's bootstrap
+    # retries (contract 4): one bootstrap blip, the bar's last frame
+    # agrees with the stdout summary on retried=1. Mutation pin: a
+    # hand-rolled offset (or a bare loop retried) would show 0.
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import classify_status
+
+    fake = FakeGmailClient(
+        messages=[
+            FakeMessage(
+                id="aaa",
+                eml=b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+            )
+        ],
+        page_size=1,
+    )
+    fake.fail("list_filters", classify_status(503))  # one bootstrap blip
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "retried=1" in result.stdout
+    last = _last_bar_frame(result.stderr)
+    assert "retried=1" in last  # the derived merge, not a hand-rolled offset
+
+
+def test_import_gmail_progress_dead_pipe_closes_and_keeps_typed_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # EPIPE on the bar's raw write must not kill the run (#61 contract,
+    # mirrored for #62): a failing run (no-date message) with a dead
+    # stderr — the first raw write closes the channel permanently (no
+    # re-attempt, no spam, no traceback) and the run keeps its typed
+    # exit 5 and its stdout summary.
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+
+    fake = FakeGmailClient(messages=[FakeMessage(id="19F6ABC", eml=b"no-date-here")])
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    _tty_on(monkeypatch)
+    attempts = _boom_raw_write(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 5  # typed incomplete, NOT an EPIPE death
+    assert "failed=1" in result.stdout
+    # the dead pipe costs only the echoes (the shared stream is closed
+    # after the bar's first write): the failure list never touches the
+    # dead pipe — the run and its typed exit are intact
+    assert "  failed 19f6abc:" not in result.stderr
+    assert len(attempts) == 1  # ONE raw write: the first closes the channel
+
+
+def test_import_gmail_progress_other_write_error_fails_loud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # narrowness (mirrors #61): the guard catches BrokenPipeError ONLY —
+    # any other write error (ENOSPC on the raw write) is a real defect
+    # and must propagate fail-loud, not be swallowed into a silent
+    # channel close. Kills the broad `except OSError` mutant.
+    import gmail_labeler.cli as cli
+
+    def enospc_raw(chunk: str) -> None:
+        raise OSError(28, "ENOSPC")
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    monkeypatch.setattr(cli, "_write_stderr", enospc_raw)
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code != 0  # fail-loud: the run does NOT complete
+    assert isinstance(result.exception, OSError)
+    assert result.exception.errno == 28
+
+
+def test_import_gyb_progress_renders_determinate_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # GYB is DETERMINATE: the total is the backup's exact msg-db row
+    # count (read by the adapter, so the engine stays I/O-free). The
+    # last frame carries 2/2 and a full bar glyph (20 blocks). stdout
+    # and the exit code are UNCHANGED.
+
+    gyb = _gyb_two_rows(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 0
+    assert "scanned=2 written=2" in result.stdout
+    last = _last_bar_frame(result.stderr)
+    assert "2/2" in last
+    assert "100%" in last
+    assert "████████████████████" in last  # full bar (20 blocks)
+
+
+def test_import_gyb_progress_suppressed_when_not_a_tty(
+    tmp_path: Path,
+) -> None:
+    # SILENT DOWNGRADE pin (contract 3): --progress with a non-TTY
+    # stderr is a byte-identical run — no bar, stderr empty.
+    gyb = _gyb_two_rows(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 0
+    # no bar frame on stderr (the pre-existing NOTE lines are a separate,
+    # pre-bar stderr surface): the bar's title renders as 'import-gyb  '
+    # (double space); the stdout summary is 'import-gyb:' (colon)
+    assert "import-gyb  " not in result.stderr
+    assert "scanned=2 written=2" in result.stdout
+
+
+def test_import_gyb_progress_partial_fraction_on_abort_never_fake_100(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # an aborted GYB run (an escaping filename aborts the whole run)
+    # shows its PARTIAL fraction — 2 of 3 rows decided before the
+    # abort — and NEVER a fake 100%. The typed exit 5 is kept.
+    import sqlite3
+
+    gyb = _gyb_two_rows(tmp_path)
+    (gyb / "2026/7/15" / "evil.eml").write_bytes(b"Subject: z\r\n\r\nthird")
+    con = sqlite3.connect(gyb / "msg-db.sqlite")
+    con.execute("INSERT INTO messages VALUES (3, '../evil.eml', '2026-07-17 10:00:00')")
+    con.execute("INSERT INTO uids VALUES (3, 'evil')")
+    con.commit()
+    con.close()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5  # typed abort, NOT an EPIPE/other death
+    assert "escapes the backup root" in result.stderr
+    last = _last_bar_frame(result.stderr)
+    assert "2/3" in last  # partial: 2 decided before the abort
+    assert "100%" not in last  # never fake determinism
+
+
+def test_import_gyb_progress_indeterminate_when_count_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # if the adapter's row-count read is unavailable (unreadable/foreign
+    # DB), the bar falls back to COUNTERS-ONLY (never fake
+    # determinism); the run still aborts with the typed GybImportError
+    # exit 5.
+
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    (gyb / "msg-db.sqlite").write_bytes(b"garbage not sqlite")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5
+    assert "import failed" in result.stderr
+    assert "█" not in result.stderr  # counters-only fallback, no glyph
+
+
+def test_import_gyb_progress_dead_pipe_closes_and_keeps_typed_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # EPIPE on the bar's raw write must not kill the run (#61 contract,
+    # mirrored for #62): an aborting GYB run with a dead stderr — the
+    # first raw write closes the channel permanently and the run keeps
+    # its typed exit 5.
+    import sqlite3
+
+    gyb = _gyb_two_rows(tmp_path)
+    (gyb / "2026/7/15" / "evil.eml").write_bytes(b"Subject: z\r\n\r\nthird")
+    con = sqlite3.connect(gyb / "msg-db.sqlite")
+    con.execute("INSERT INTO messages VALUES (3, '../evil.eml', '2026-07-17 10:00:00')")
+    con.execute("INSERT INTO uids VALUES (3, 'evil')")
+    con.commit()
+    con.close()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    _tty_on(monkeypatch)
+    attempts = _boom_raw_write(monkeypatch)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5  # typed abort, NOT an EPIPE death
+    assert len(attempts) == 1  # ONE raw write: the first closes the channel
+
+
+def test_progress_flag_in_help_for_both_commands() -> None:
+    # --progress is documented on BOTH commands (the opt-in flag).
+    for cmd in ("import-gmail", "import-gyb"):
+        result = runner.invoke(app, ["dataset", cmd, "--help"])
+        assert result.exit_code == 0
+        assert "--progress" in result.stdout

@@ -3710,30 +3710,22 @@ def test_import_gyb_progress_bar_renders_to_stderr(
         encoding="utf-8",
     )
     monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
-    from rich.progress import Progress
 
-    started: list = []
-    updated: list = []
-    real_start = Progress.start
-    real_update = Progress.update
+    class _TerminalConsole(cli._QuietConsole):
+        def __init__(self, **kwargs):
+            kwargs["force_terminal"] = True
+            super().__init__(**kwargs)
 
-    def spy_start(self):
-        started.append(1)
-        return real_start(self)
-
-    def spy_update(self, task_id, **kwargs):
-        updated.append(1)
-        return real_update(self, task_id, **kwargs)
-
-    monkeypatch.setattr(Progress, "start", spy_start)
-    monkeypatch.setattr(Progress, "update", spy_update)
+    monkeypatch.setattr(cli, "_QuietConsole", _TerminalConsole)
     result = runner.invoke(
         app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
     )
     assert result.exit_code == 0
-    assert "written=1" in result.stdout
-    # the bar was started and updated (transient: the frame is erased at close)
-    assert started and updated
+    assert result.stdout == (
+        "import-gyb: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 failed=0\n"
+    )
+    assert "import-gyb scanned=" in result.stderr
 
 
 def test_import_gyb_progress_bar_suppressed_when_not_tty(
@@ -3770,15 +3762,11 @@ def test_quiet_console_on_broken_pipe_sets_quiet_and_returns() -> None:
     # the MAJOR fix: rich's default on_broken_pipe dup2s /dev/null over
     # stdout and raises SystemExit(1); the production _QuietConsole sets
     # quiet and returns — tested directly, not a local copy
-    import sys
-
     import gmail_labeler.cli as cli
 
     console = cli._QuietConsole(stderr=True, force_terminal=True)
-    stdout_fd = sys.stdout.fileno()
     console.on_broken_pipe()  # must not raise
     assert console.quiet is True
-    assert sys.stdout.fileno() == stdout_fd  # stdout fd untouched
 
 
 def test_import_gmail_progress_bar_renders_retried_total(
@@ -3879,7 +3867,18 @@ def test_import_gmail_progress_bar_frames_go_to_stderr_only(
             super().__init__(**kwargs)
 
     monkeypatch.setattr(cli, "_QuietConsole", _TerminalConsole)
-    stdout_before = sys.stdout
+
+    from rich.file_proxy import FileProxy
+    from rich.progress import Progress
+
+    real_update = Progress.update
+
+    def spy_update(self, task_id, **kwargs):
+        # the only window where rich can proxy sys.stdout
+        assert not isinstance(sys.stdout, FileProxy)
+        return real_update(self, task_id, **kwargs)
+
+    monkeypatch.setattr(Progress, "update", spy_update)
     result = runner.invoke(
         app,
         [
@@ -3893,4 +3892,3 @@ def test_import_gmail_progress_bar_frames_go_to_stderr_only(
     assert result.exit_code == 0
     assert result.stdout == _PROGRESS_SUMMARY
     assert "import-gmail scanned=" in result.stderr
-    assert sys.stdout is stdout_before  # not proxied

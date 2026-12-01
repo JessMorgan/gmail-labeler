@@ -10,7 +10,6 @@ yet" from "typo" — and never silently succeed.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import sys
 from pathlib import Path
@@ -286,8 +285,7 @@ class _ProgressBar:
 
     def close(self) -> None:
         self._closed = True
-        with contextlib.suppress(BrokenPipeError):
-            self._progress.stop()
+        self._progress.stop()
 
 
 def _progress_bar_wanted(verbose: int) -> bool:
@@ -636,14 +634,21 @@ def dataset_import_gyb(
         # wired only when bar exists (the call site passes the callback
         # only when bar is truthy); the assert is a contract, not a guard
         assert bar is not None
+        # cap the displayed total at the bound: a bounded smoke run reads
+        # as an unfinished job against the full msg-db row count
+        total = (
+            min(snap.total, max_messages) if max_messages is not None else snap.total
+        )
         bar.update(
             snap.scanned,
-            f"import-gyb scanned={snap.scanned}/{snap.total} "
+            f"import-gyb scanned={snap.scanned}/{total} "
             f"written={snap.written} failed={snap.failed_count}",
-            total=snap.total,
+            total=total,
         )
 
     def _bar_row(message_id: str, snap: GybProgressSnapshot) -> None:
+        # the id rides the separate argument (invariant #5); the bar only
+        # needs the snapshot — the id is discarded here
         _bar_update(snap)
 
     try:

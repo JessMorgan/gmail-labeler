@@ -24,10 +24,12 @@ does not ship releases yet.
     machine-parseable contract; a permanent bar would double-report.
   - Refresh throttle: rich's `refresh_per_second=10` — smooth enough to
     read, cheap enough to not spam a slow pipe.
-  - Single task, one line: description carries the counts (scanned/written/
-    failed/retried), bar + TaskProgressColumn + TimeElapsedColumn.
-  - Determinate for gyb (msg-db row count is exact), indeterminate for
-    gmail (the client carries no resultSizeEstimate — no total is faked).
+  - Single task, one line: description carries the counts (gmail:
+    scanned/written/failed/retried; gyb: scanned/total/written/failed),
+    bar + TaskProgressColumn + TimeElapsedColumn.
+  - Determinate for gyb (msg-db row count is exact, capped at
+    --max-messages when set), indeterminate for gmail (the client carries
+    no resultSizeEstimate — no total is faked).
   - Post-run summary: unchanged stdout line; the bar closes silently.
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks

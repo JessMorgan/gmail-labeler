@@ -228,7 +228,11 @@ def _start_progress_bar(
     ``gmail_labeler.progress`` (the rendering module owns rich); this
     indirection is the CLI's test seam — integration tests swap it for a
     recorder to pin the callback wiring (which snapshot fields reach the
-    bar, and that close runs exactly once) without needing a TTY."""
+    bar, and that close runs exactly once) without needing a TTY. Keep this
+    wrapper's signature in step with ``make_progress_bar``: ``json_mode``
+    is today's deliberate dead pass-through (neither import command has a
+    --json path yet — the contract's guard stays whole for the day one
+    lands)."""
     from .progress import make_progress_bar
 
     return make_progress_bar(

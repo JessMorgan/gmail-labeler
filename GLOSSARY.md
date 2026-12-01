@@ -225,6 +225,18 @@ the revision is stored, not merely attempted. No message bodies cross the
 seam (Invariant 5).
 _Avoid_: "progress bar" for the seam (a bar is one consumer).
 
+**Progress Bar**:
+The opt-in live rendering consumer of the *Progress Seam* (`--progress`):
+a transient single-line stderr bar driven by the engines' frozen
+count-snapshots, silently downgraded (plain run, no error) off a TTY,
+under `-v`/`-vv`, or on `--json` output paths. The Gmail Import's bar is
+indeterminate (no total crosses the seam); the GYB Import's is
+determinate (the backup index states its exact count). The seam never
+learns the bar exists; the command's stdout summary stays the run's
+durable record.
+_Avoid_: conflating it with the seam — the seam is the contract, the bar
+is one consumer of it.
+
 **Import Outcome**:
 The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),

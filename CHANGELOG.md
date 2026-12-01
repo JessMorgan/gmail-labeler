@@ -8,6 +8,24 @@ does not ship releases yet.
 
 ### Added
 
+- `--progress` on `dataset import-gmail` and `dataset import-gyb`: an
+  opt-in live progress bar rendered to STDERR by a new adapter module
+  (`progress.py`) that consumes the frozen-snapshot seam — the engines
+  stay I/O-free (the GYB engine gained twin `on_page`/`on_row` callbacks
+  under #61's exact discipline: frozen slots int-only snapshots, fresh
+  per fire, ids ride the row callback only; invariant #5). The bar is
+  transient (it erases itself; the stdout summary is the run's durable
+  record), single-task, event-driven with an adapter-side 10 fps render
+  budget, indeterminate for Gmail (the seam carries no total and Gmail's
+  slop `resultSizeEstimate` never crosses it — no faked determinism) and
+  determinate for GYB (the exact msg-db row count rides the snapshot).
+  Suppression is a silent downgrade — no bar, no error — off a TTY,
+  under `-v`/`-vv` (explicit progress lines win), or on `--json` paths;
+  stdout and exit codes stay byte-identical at every setting, and a dead
+  stderr pipe closes the rendering permanently (the #61 guard precedence,
+  mirrored — including over rich's own `SystemExit` pipe handling, which
+  the bar's Console subclass restores to `BrokenPipeError` so the guard
+  can eat it) (ticket #62).
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
   (`on_page`/`on_message`) that hand the CLI frozen `ProgressSnapshot`s —

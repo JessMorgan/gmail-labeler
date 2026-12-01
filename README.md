@@ -103,6 +103,7 @@ land without a keyring.
 gmail-labeler auth                    # credential status
 gmail-labeler auth login              # one-time desktop OAuth consent flow
 gmail-labeler dataset import-gmail    # fetch labeled mail via the Gmail API
+gmail-labeler dataset import-gmail --progress    # ... with a live bar on STDERR
 gmail-labeler dataset import-gyb      # import a Got Your Back backup (offline)
 gmail-labeler dataset sync-labels     # refresh corpus labels from mailbox changes (--full-resync: no history needed)
 gmail-labeler dataset analyze         # per-label report: counts, recency, dup rate, filter attribution
@@ -119,14 +120,19 @@ line with `uv run ` — e.g. `uv run gmail-labeler --help` always works.)
 
 Every command takes `--config PATH`. `dataset import-gmail` takes `--query`
 (default `in:anywhere -in:spam -in:trash -in:draft`), `--max-messages` (smoke
-runs), and `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
+runs), `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
 completed page, `-vv` adds per-message outcome lines; a final line is also
 printed when the loop returns early — max-messages bound or page-fetch
-failure — while an exception abort prints nothing extra). stdout and exit
+failure — while an exception abort prints nothing extra), and `--progress`
+(a live bar on STDERR while the import runs — transient, it erases itself
+so the stdout summary stays the record; indeterminate, because the progress
+seam carries no total and Gmail's slop `resultSizeEstimate` never crosses
+it; silently downgraded — no bar, no error — off a TTY, under `-v`/`-vv`
+where the explicit lines win, or on `--json` output paths). stdout and exit
 codes are unchanged at every level: on the progress channel — the
-`-v`/`-vv` lines and this import's own failure list — a dead stderr
-pipe costs the echoes, never the run or its typed exit, and failure-list
-ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
+`-v`/`-vv` lines, the `--progress` bar, and this import's own failure list —
+a dead stderr pipe costs the echoes, never the run or its typed exit, and
+failure-list ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
 out of the import — with Additive-only + skip-present and the append-only
 corpus, including them would be a permanent one-way door. Exclusion is
 two-layer: the query carries the documented `-in:draft` token, and the ingest
@@ -157,10 +163,12 @@ when the corpus has none, seeded from the first list page before any
 message is ingested (or warns and leaves the corpus birth-eligible when no
 seed is available); import never advances an existing cursor, and
 `dataset import-gyb` never writes one. `dataset import-gyb` takes
-`--path`, `--max-messages`, and
-`--system-labels` (comma-separated extras — the delimiter is a comma, so
-label names containing commas cannot be expressed via the flag); it does
-not write sidecars, so for GYB-only corpora `dataset analyze` withholds
+`--path`, `--max-messages`, `--system-labels` (comma-separated extras — the
+delimiter is a comma, so label names containing commas cannot be expressed
+via the flag), and `--progress` (the same transient stderr bar, but
+determinate: the backup index states its exact row count up front; silent
+downgrade off a TTY or on `--json` paths, stdout and exit codes unchanged);
+it does not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail
 history from the corpus's Sync Cursor (ADR-0008) and appends a label

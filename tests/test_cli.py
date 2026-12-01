@@ -3589,3 +3589,309 @@ def test_sync_labels_also_import_gmail_store_fault_exits_5_keeps_sync(
     cursor = store.read_cursor()
     assert cursor is not None and cursor.history_id == 500  # advance held
     assert "Traceback" not in (result.stdout + result.stderr)
+
+
+# ---- #62 --progress: the live bar (seam's rendering consumer, stderr) ----
+
+
+class _BarRecorder:
+    """Stands in for ProgressBar behind the CLI's ``_start_progress_bar``
+    seam: records the fields the wiring hands the bar (proving the
+    seam→bar data path, the ONE retried merge, and the close-once
+    lifecycle) without needing a TTY. ``dead=True`` mimics the real bar's
+    closed-forever state (unit-pinned in test_progress): renders nothing,
+    raises nothing."""
+
+    def __init__(self, *, dead: bool = False) -> None:
+        self.updates: list[dict[str, object]] = []
+        self.pulses = 0
+        self.closes = 0
+        self._dead = dead
+
+    def update(self, **fields: object) -> None:
+        if not self._dead:
+            self.updates.append(fields)
+
+    def pulse(self) -> None:
+        if not self._dead:
+            self.pulses += 1
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+def _install_bar(
+    monkeypatch: pytest.MonkeyPatch, recorder: _BarRecorder
+) -> list[dict[str, object]]:
+    """Patch the CLI's bar seam; returns the factory-kwarg census (pins the
+    command/determinate choices alongside the recorder's field census)."""
+    import gmail_labeler.cli as cli
+
+    seen: list[dict[str, object]] = []
+
+    def fake_start(**kw: object) -> _BarRecorder:
+        seen.append(kw)
+        return recorder
+
+    monkeypatch.setattr(cli, "_start_progress_bar", fake_start)
+    return seen
+
+
+def test_progress_flag_advertised_on_both_imports() -> None:
+    for cmd in ("import-gmail", "import-gyb"):
+        result = runner.invoke(app, ["dataset", cmd, "--help"])
+        assert result.exit_code == 0
+        assert "--progress" in result.output
+
+
+def test_import_gmail_progress_off_tty_downgrades_silently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # contract 3: stderr not a TTY (the CliRunner stream) → the command is
+    # the plain default run byte-for-byte: same stdout, EMPTY stderr, exit
+    # 0 — no bar, no error, no ANSI
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr == ""
+
+
+def test_import_gmail_progress_suppressed_under_verbose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # contract 3: -v/-vv explicit progress lines WIN — the bar gate returns
+    # None under verbosity and the stderr stays the exact #61 page lines,
+    # byte-identical to -v alone (no ANSI anywhere)
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "-v",
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert result.stderr.splitlines() == [
+        "import-gmail: page scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+        "import-gmail: page scanned=2 written=2 skipped_present=0 "
+        "skipped_draft_chat=0 retried=0 failed=0",
+    ]
+    assert "\x1b" not in result.stderr
+
+
+def test_import_gyb_progress_off_tty_downgrades_silently(tmp_path: Path) -> None:
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 0
+    assert (
+        result.stdout == "import-gyb: scanned=1 written=1 skipped_present=0 "
+        "skipped_draft_chat=0 failed=0\n"
+    )
+    assert result.stderr == ""
+
+
+def test_import_gmail_bar_wiring_consumes_seam_with_merged_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # contract 4 (pinned through the CLI's bar seam): the bar gets fresh
+    # snapshot fields per page fire, and its retry number comes ONLY from
+    # ProgressSnapshot.retried_total(bootstrap.retried) — one bootstrap
+    # blip + one in-loop blip over two pages must show retried=2 on EVERY
+    # update. Mutation pin: handing the bar the raw snap.retried shows
+    # retried=1. Also pins the layout choice reaching the factory:
+    # determinate=False (the Gmail seam carries no total).
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+    from gmail_labeler.gmail_errors import classify_status
+
+    fake = FakeGmailClient(
+        messages=[
+            FakeMessage(
+                id="aaa",
+                eml=b"Subject: x\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+            ),
+            FakeMessage(
+                id="bbb",
+                eml=b"Subject: y\r\nDate: Sun, 30 Oct 2026 10:00:00 +0000\r\n\r\nb",
+            ),
+        ],
+        page_size=1,
+    )
+    fake.fail("list_filters", classify_status(503))  # bootstrap source
+    fake.fail("get_message", classify_status(503))  # in-loop source (aaa)
+    monkeypatch.setattr("gmail_labeler.gmail_import.time.sleep", lambda _s: None)
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    rec = _BarRecorder()
+    seen = _install_bar(monkeypatch, rec)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == (
+        "import-gmail: scanned=2 written=2 skipped_present=0 "
+        "skipped_draft_chat=0 retried=2 failed=0\n"
+    )  # stdout untouched by the bar, and the bar's numbers share its scale
+    assert [u["retried"] for u in rec.updates] == [2, 2]
+    assert rec.updates[-1]["scanned"] == 2 and rec.updates[-1]["written"] == 2
+    assert set(rec.updates[0]) == {
+        "scanned",
+        "written",
+        "skipped_present",
+        "skipped_draft_chat",
+        "retried",
+        "failed",
+    }  # no total key: the Gmail bar never fakes a denominator
+    assert rec.pulses == 2  # one liveness pulse per stub
+    assert rec.closes == 1
+    assert seen[0]["command"] == "import-gmail" and seen[0]["determinate"] is False
+
+
+def test_import_gmail_bar_closed_once_on_failed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the finally-close: an exit-5 run (a failed message) still closes its
+    # live region exactly once — and the post-run failure list keeps
+    # printing on the now-idle stderr channel (no live region fighting it)
+    import gmail_labeler.cli as cli
+    from gmail_labeler.fake_gmail import FakeGmailClient, FakeMessage
+
+    fake = FakeGmailClient(
+        # no Date header + no internalDate: 'no authoritative timestamp'
+        messages=[FakeMessage(id="aaa", eml=b"no-date-here")]
+    )
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: fake)
+    rec = _BarRecorder()
+    _install_bar(monkeypatch, rec)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 5
+    assert rec.closes == 1
+    assert "failed aaa: no authoritative timestamp" in result.stderr
+
+
+def test_import_gmail_survives_dead_bar_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the real bar closes its rendering permanently on the first
+    # BrokenPipeError (unit-pinned in test_progress, where the guard lives);
+    # the run behind a closed bar completes to its typed outcome with the
+    # stdout contract intact — callbacks-must-not-raise holds end to end
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    rec = _BarRecorder(dead=True)
+    _install_bar(monkeypatch, rec)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.stdout == _PROGRESS_SUMMARY
+    assert rec.updates == [] and rec.pulses == 0
+    assert rec.closes == 1  # close on a closed bar is a no-op, still called
+
+
+def test_import_gyb_bar_wiring_gets_exact_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the GYB twin: the completion snapshot's exact msg-db count rides the
+    # update as total (the determinate bar's honest denominator — factory
+    # pinned with determinate=True), and the offline path sends no retried
+    gyb = _gyb_fixture(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+
+    rec = _BarRecorder()
+    seen = _install_bar(monkeypatch, rec)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 0
+    assert rec.updates == [
+        {
+            "scanned": 1,
+            "written": 1,
+            "skipped_present": 0,
+            "skipped_draft_chat": 0,
+            "failed": 0,
+            "total": 1,
+        }
+    ]
+    assert rec.pulses == 1
+    assert rec.closes == 1
+    assert seen[0]["command"] == "import-gyb" and seen[0]["determinate"] is True
+
+
+def test_import_gyb_bar_closed_once_on_aborted_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the GYB finally-close twin: a corrupt-backup abort (exit 5) still
+    # stops the live region exactly once before the typed error echo
+
+    gyb = tmp_path / "gyb"
+    gyb.mkdir()
+    (gyb / "msg-db.sqlite").write_bytes(b"not a database at all")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    rec = _BarRecorder()
+    _install_bar(monkeypatch, rec)
+    result = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert result.exit_code == 5
+    assert rec.closes == 1
+    assert "import failed" in result.stderr

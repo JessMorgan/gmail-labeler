@@ -3879,7 +3879,7 @@ def test_import_gyb_default_run_does_no_progress_related_io(
 
     def spy(db_path: object) -> int:
         calls.append(str(db_path))
-        return 1
+        return 2  # the fixture's true row count: the bar renders 2/2
 
     monkeypatch.setattr(cli, "_gyb_row_total", spy)
     gyb = _gyb_two_rows(tmp_path)
@@ -3892,8 +3892,15 @@ def test_import_gyb_default_run_does_no_progress_related_io(
     assert default_run.exit_code == 0, default_run.output
     assert calls == []  # no progress-related I/O on the off path
     _tty_on(monkeypatch)
+    # the bar-active leg gets a FRESH corpus: it renders a clean
+    # determinate 2/2 run, not a clamped stale-import run
+    cfg_on = tmp_path / "config_on.toml"
+    cfg_on.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus_on"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
     on_run = runner.invoke(
-        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+        app, ["dataset", "import-gyb", "--config", str(cfg_on), "--progress"]
     )
     assert on_run.exit_code == 0, on_run.output
     assert len(calls) == 1  # the exact row count is read once, for the bar

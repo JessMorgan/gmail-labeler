@@ -44,9 +44,11 @@ does not ship releases yet.
   bar is active (a default run does zero progress-related I/O); the
   glyph pair falls back to ASCII (`#`/`-`) when the target stream's
   encoding is known and cannot encode the block glyphs (e.g. a C/POSIX
-  TTY, encoding `ascii`; an unknown/None encoding keeps the block
-  pair), and the printed percent is derived from the glyph (one slot =
-  5%) so bar and number can never disagree; **(d)
+  TTY, encoding `ascii`); an unknown (None) encoding keeps the block
+  pair — an unresolvable codec name falls back to ASCII defensively
+  (unreachable from `sys.stderr.encoding`), and the printed percent is
+  derived from the glyph (one slot = 5%) so bar and number can never
+  disagree; **(d)
   determinacy** — the import-gyb bar is
   DETERMINATE (the exact msg-db row count, read by the adapter in one
   read-only `COUNT(*)` so the engine stays I/O-free; unreadable/foreign

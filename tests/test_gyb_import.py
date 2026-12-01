@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from gmail_labeler.corpus_store import CorpusStore
-from gmail_labeler.gyb_import import import_gyb, read_gyb_index
+from gmail_labeler.gyb_import import GybImportError, import_gyb, read_gyb_index
 from gmail_labeler.sync_cursor import SIDECAR_CURSOR
 
 
@@ -742,3 +742,128 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
     assert stats.written == 1  # the import itself happened
     assert not (store.root / SIDECAR_CURSOR).exists()
     assert store.read_cursor() is None
+
+
+# ---- #62 progress callbacks (seam: engine on_page/on_row) ----
+
+
+def test_import_gyb_progress_callbacks_default_to_none(tmp_path: Path) -> None:
+    # #62: the seam is opt-in AT THE SIGNATURE — a non-None default would
+    # wire a renderer into every caller without asking
+    import inspect
+
+    sig = inspect.signature(import_gyb)
+    assert sig.parameters["on_page"].default is None
+    assert sig.parameters["on_row"].default is None
+
+
+def test_on_page_fires_at_start_and_end_with_exact_total(tmp_path: Path) -> None:
+    make_gyb(
+        tmp_path,
+        [
+            ("aaaa", "2026-07-15 23:48:51", ["Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["Work"]),
+        ],
+    )
+    snaps: list = []
+    import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        on_page=snaps.append,
+    )
+    # start + end: two fires, total exact at both, counts monotonic
+    assert len(snaps) == 2
+    assert snaps[0].total == 2
+    assert snaps[0].scanned == 0
+    assert snaps[1].total == 2
+    assert snaps[1].scanned == 2
+    assert snaps[1].written == 2
+    assert snaps[1].failed_count == 0
+
+
+def test_on_row_fires_per_row_with_id_and_fresh_snapshot(tmp_path: Path) -> None:
+    make_gyb(
+        tmp_path,
+        [
+            ("aaaa", "2026-07-15 23:48:51", ["Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["Work"]),
+        ],
+    )
+    events: list = []
+    stats = import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        on_row=lambda mid, snap: events.append((mid, snap)),
+    )
+    assert [mid for mid, _ in events] == ["aaaa", "bbbb"]
+    # fresh snapshot per fire: no shared mutable state
+    assert events[0][1] is not events[1][1]
+    assert events[0][1].scanned == 1
+    assert events[1][1].scanned == 2
+    assert events[1][1].written == 2
+    assert stats.scanned == 2
+
+
+def test_on_page_fires_on_max_messages_bound(tmp_path: Path) -> None:
+    make_gyb(
+        tmp_path,
+        [
+            ("aaaa", "2026-07-15 23:48:51", ["Work"]),
+            ("bbbb", "2026-07-16 10:00:00", ["Work"]),
+            ("cccc", "2026-07-17 09:00:00", ["Work"]),
+        ],
+    )
+    snaps: list = []
+    stats = import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        max_messages=2,
+        on_page=snaps.append,
+    )
+    # start + bound return: two fires, final counts at the bound
+    assert len(snaps) == 2
+    assert snaps[-1].scanned == 2
+    assert stats.scanned == 2
+
+
+def test_on_page_fires_nothing_on_noop(tmp_path: Path) -> None:
+    make_gyb(tmp_path, [("aaaa", "2026-07-15 23:48:51", ["Work"])])
+    snaps: list = []
+    stats = import_gyb(
+        tmp_path,
+        CorpusStore(tmp_path / "corpus"),
+        max_messages=0,
+        on_page=snaps.append,
+    )
+    assert snaps == []
+    assert stats.scanned == 0
+
+
+def test_on_row_fires_on_abort_path(tmp_path: Path) -> None:
+    # an escaping message_filename aborts the run; the row event fires
+    # BEFORE the abort (the outcome is decided), and on_page fires on the
+    # abort path so the bar sees final counts
+    make_gyb(
+        tmp_path,
+        [("aaaa", "2026-07-15 23:48:51", ["Work"])],
+    )
+    # corrupt the filename to escape the root
+    import sqlite3
+
+    con = sqlite3.connect(tmp_path / "msg-db.sqlite")
+    con.execute("UPDATE messages SET message_filename = '../evil.eml'")
+    con.commit()
+    con.close()
+    events: list = []
+    snaps: list = []
+    with pytest.raises(GybImportError):
+        import_gyb(
+            tmp_path,
+            CorpusStore(tmp_path / "corpus"),
+            on_page=snaps.append,
+            on_row=lambda mid, snap: events.append((mid, snap)),
+        )
+    # start + abort: two page fires; the aborting row never reaches the
+    # bottom-of-loop row event (its outcome is never decided)
+    assert len(snaps) == 2
+    assert events == []

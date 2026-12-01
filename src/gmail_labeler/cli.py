@@ -10,6 +10,7 @@ yet" from "typo" — and never silently succeed.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -214,6 +215,72 @@ def make_guarded_emit() -> Callable[[str], None]:
     return emit
 
 
+class _ProgressBar:
+    """Live single-task bar on STDERR (#62) — the Progress Seam's rendering
+    consumer. Built only when the caller's gate says the bar is wanted
+    (TTY stderr, no -v/-vv, no --json); the engine stays I/O-free and hands
+    frozen snapshots here. Callbacks must not raise — the first
+    BrokenPipeError permanently closes the bar (mirrors #61's guarded
+    emit); any other error propagates fail-loud. Transient: the bar closes
+    at the end of the run and the stdout summary line stays the
+    machine-parseable contract."""
+
+    def __init__(self, command: str, total: int | None) -> None:
+        from rich.console import Console
+        from rich.progress import (
+            BarColumn,
+            Progress,
+            TaskProgressColumn,
+            TextColumn,
+            TimeElapsedColumn,
+        )
+
+        self._console = Console(stderr=True)
+        self._progress = Progress(
+            TextColumn("[bold]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+            console=self._console,
+            refresh_per_second=10,
+        )
+        self._task_id = self._progress.add_task(command, total=total)
+        self._progress.start()
+        self._closed = False
+
+    def update(
+        self, completed: int, description: str, total: int | None = None
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            kwargs: dict = {"completed": completed, "description": description}
+            if total is not None:
+                kwargs["total"] = total
+            self._progress.update(self._task_id, **kwargs)
+        except BrokenPipeError:
+            self._closed = True
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(BrokenPipeError):
+            self._progress.stop()
+
+
+def _progress_bar_wanted(verbose: int) -> bool:
+    """The bar's gate (#62): opt-in flag, TTY stderr, no -v/-vv (explicit
+    progress lines win and keep rendering), no --json path (neither
+    command has one today — the check is kept for the contract's sake).
+    Silent downgrade: the caller runs the command normally with no bar."""
+    import sys
+
+    if verbose >= 1:
+        return False
+    return sys.stderr.isatty()
+
+
 def _render_failures(
     failed: list[tuple[str, str]],
     *,
@@ -338,6 +405,16 @@ def dataset_import_gmail(
             "unchanged at every level (ticket #61)"
         ),
     ),
+    progress: bool = typer.Option(
+        False,
+        "--progress",
+        help=(
+            "Render a live progress bar on STDERR (opt-in, default off). "
+            "Suppressed silently when stderr is not a TTY, when -v/-vv is "
+            "active (explicit progress lines win), or on --json output "
+            "paths; stdout and exit codes are unchanged (ticket #62)"
+        ),
+    ),
 ) -> None:
     """Import labeled mail from the Gmail API into the corpus.
 
@@ -395,7 +472,31 @@ def dataset_import_gmail(
     def _message_line(message_id: str, outcome: ImportOutcome) -> None:
         _emit(f"import-gmail: {message_id} {outcome}")
 
-    on_page = _page_line if verbose >= 1 else None
+    # #62: the live bar consumes the SAME seam — fresh ProgressSnapshots
+    # only, the displayable retry total via retried_total() (never a
+    # hand-rolled offset). Indeterminate: the client carries no
+    # resultSizeEstimate, so no total is faked. The bar is suppressed
+    # silently (no bar, no error) when stderr is not a TTY or -v/-vv is
+    # active — explicit progress lines win and keep rendering.
+    bar = (
+        _ProgressBar("import-gmail", total=None)
+        if progress and _progress_bar_wanted(verbose)
+        else None
+    )
+
+    def _bar_update(snap: ProgressSnapshot) -> None:
+        if bar is None:
+            return
+        bar.update(
+            snap.scanned,
+            f"import-gmail scanned={snap.scanned} written={snap.written} "
+            f"skipped_present={snap.skipped_present} "
+            f"skipped_draft_chat={snap.skipped_draft_chat} "
+            f"retried={snap.retried_total(bootstrap.retried)} "
+            f"failed={snap.failed_count}",
+        )
+
+    on_page = _page_line if verbose >= 1 else (_bar_update if bar else None)
     on_message = _message_line if verbose >= 2 else None
     try:
         write_filters_snapshot(store, filters)
@@ -415,6 +516,9 @@ def dataset_import_gmail(
     except (GmailError, CorpusError) as e:
         typer.echo(f"import failed: {e}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+    finally:
+        if bar is not None:
+            bar.close()
     stats.retried += bootstrap.retried  # settings blips count too
     typer.echo(
         f"import-gmail: scanned={stats.scanned} written={stats.written} "
@@ -461,6 +565,15 @@ def dataset_import_gyb(
             "tokens alone"
         ),
     ),
+    progress: bool = typer.Option(
+        False,
+        "--progress",
+        help=(
+            "Render a live progress bar on STDERR (opt-in, default off). "
+            "Suppressed silently when stderr is not a TTY or on --json "
+            "output paths; stdout and exit codes are unchanged (ticket #62)"
+        ),
+    ),
 ) -> None:
     """Import a Got Your Back backup directory into the corpus.
 
@@ -492,6 +605,30 @@ def dataset_import_gyb(
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
     store = CorpusStore(cfg.corpus.dir)
     _dataset_store_modes(store)
+    # #62: the live bar consumes the gyb seam — fresh GybProgressSnapshots
+    # only, determinate (the msg-db row count is exact). Suppressed silently
+    # when stderr is not a TTY; stdout and exit codes are unchanged.
+    bar = (
+        _ProgressBar("import-gyb", total=None)
+        if progress and _progress_bar_wanted(0)
+        else None
+    )
+
+    def _bar_update(snap) -> None:
+        if bar is None:
+            return
+        bar.update(
+            snap.scanned,
+            f"import-gyb scanned={snap.scanned}/{snap.total} "
+            f"written={snap.written} skipped_present={snap.skipped_present} "
+            f"skipped_draft_chat={snap.skipped_draft_chat} "
+            f"failed={snap.failed_count}",
+            total=snap.total,
+        )
+
+    def _bar_row(message_id: str, snap) -> None:
+        _bar_update(snap)
+
     try:
         stats = import_gyb(
             root,
@@ -500,6 +637,8 @@ def dataset_import_gyb(
             system_labels_extra=frozenset(
                 part.strip() for part in system_labels.split(",") if part.strip()
             ),
+            on_page=_bar_update if bar else None,
+            on_row=_bar_row if bar else None,
         )
     except (CorpusError, GybImportError) as e:
         # GybImportError: corrupt DB, foreign schema, locked file, index
@@ -520,6 +659,9 @@ def dataset_import_gyb(
         )
         typer.echo(f"import failed: {e}{state}", err=True)
         raise typer.Exit(code=_OPERATION_ERROR_EXIT) from None
+    finally:
+        if bar is not None:
+            bar.close()
     typer.echo(
         f"import-gyb: scanned={stats.scanned} written={stats.written} "
         f"skipped_present={stats.skipped_present} "

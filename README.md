@@ -119,10 +119,15 @@ line with `uv run ` — e.g. `uv run gmail-labeler --help` always works.)
 
 Every command takes `--config PATH`. `dataset import-gmail` takes `--query`
 (default `in:anywhere -in:spam -in:trash -in:draft`), `--max-messages` (smoke
-runs), and `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
+runs), `-v`/`-vv` (opt-in progress on STDERR: `-v` one page summary per
 completed page, `-vv` adds per-message outcome lines; a final line is also
 printed when the loop returns early — max-messages bound or page-fetch
-failure — while an exception abort prints nothing extra). stdout and exit
+failure — while an exception abort prints nothing extra), and `--progress`
+(opt-in live progress bar on STDERR — a rich single-task bar fed by the
+same frozen-snapshot seam; indeterminate, since the client carries no
+resultSizeEstimate; suppressed silently when stderr is not a TTY, when
+`-v`/`-vv` is active — explicit progress lines win — or on `--json` output
+paths; stdout and exit codes are unchanged). stdout and exit
 codes are unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines and this import's own failure list — a dead stderr
 pipe costs the echoes, never the run or its typed exit, and failure-list
@@ -157,9 +162,13 @@ when the corpus has none, seeded from the first list page before any
 message is ingested (or warns and leaves the corpus birth-eligible when no
 seed is available); import never advances an existing cursor, and
 `dataset import-gyb` never writes one. `dataset import-gyb` takes
-`--path`, `--max-messages`, and
+`--path`, `--max-messages`,
 `--system-labels` (comma-separated extras — the delimiter is a comma, so
-label names containing commas cannot be expressed via the flag); it does
+label names containing commas cannot be expressed via the flag), and
+`--progress` (opt-in live progress bar on STDERR — a rich single-task bar
+fed by the gyb seam's frozen snapshots; determinate, since the msg-db row
+count is exact; suppressed silently when stderr is not a TTY or on
+`--json` output paths; stdout and exit codes are unchanged); it does
 not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail

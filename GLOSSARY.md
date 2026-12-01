@@ -225,6 +225,18 @@ the revision is stored, not merely attempted. No message bodies cross the
 seam (Invariant 5).
 _Avoid_: "progress bar" for the seam (a bar is one consumer).
 
+**Progress Bar**:
+The live single-task bar a CLI adapter renders on STDERR for a long-running
+Acquisition command — the Progress Seam's rendering consumer. It consumes
+frozen count-snapshots (never hand-rolled counts), renders to STDERR only
+(stdout stays byte-identical), and is suppressed silently (no bar, no
+error) when stderr is not a TTY, when explicit progress lines (`-v`/`-vv`)
+are active, or on `--json` output paths. Transient: the bar closes at the
+end of the run and the stdout summary line stays the machine-parseable
+contract.
+_Avoid_: "progress bar" for the seam itself (the seam is the contract; the
+bar is one consumer).
+
 **Import Outcome**:
 The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),

@@ -8,6 +8,26 @@ does not ship releases yet.
 
 ### Added
 
+- `--progress` on `dataset import-gmail` and `dataset import-gyb`: an
+  opt-in live progress bar on STDERR (rich single-task bar, transient —
+  closes at the end of the run; stdout and exit codes are unchanged).
+  import-gmail consumes the #61 seam exactly (fresh `ProgressSnapshot`s
+  only; the displayable retry total via `retried_total()`, never a
+  hand-rolled offset); import-gyb gains twin optional `on_page`/`on_row`
+  callbacks (frozen `GybProgressSnapshot`, slots, ints-only counts, fresh
+  per fire, no bodies/subjects — message ids ride the row callback's
+  separate argument). Suppression is silent downgrade: no bar, no error,
+  when stderr is not a TTY, when `-v`/`-vv` is active (explicit progress
+  lines win), or on `--json` output paths. Free-axis decisions:
+  - Transient bar (closes at run end) — the stdout summary line stays the
+    machine-parseable contract; a permanent bar would double-report.
+  - Refresh throttle: rich's `refresh_per_second=10` — smooth enough to
+    read, cheap enough to not spam a slow pipe.
+  - Single task, one line: description carries the counts (scanned/written/
+    skipped/failed/retried), bar + TaskProgressColumn + TimeElapsedColumn.
+  - Determinate for gyb (msg-db row count is exact), indeterminate for
+    gmail (the client carries no resultSizeEstimate — no total is faked).
+  - Post-run summary: unchanged stdout line; the bar closes silently.
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and
   `-vv` per-message outcome lines to STDERR, fed by engine callbacks
   (`on_page`/`on_message`) that hand the CLI frozen `ProgressSnapshot`s —
@@ -16,7 +36,7 @@ does not ship releases yet.
   on the progress channel (the `-v`/`-vv` lines and this import's own
   failure list), ids print lowercased (store-key form) and a dead stderr
   pipe costs only the echoes, never the run or its typed exit — and
-  #62's progress bar is specified to consume the same seam (ticket #61).
+  #62's progress bar consumes the same seam (ticket #61).
 - Date Provenance on the record contract (`CorpusRecord.date_provenance`):
   Gmail Import stamps server `internalDate` vs MIME `Date`-header fallback
   distinctly, GYB Import stamps its own source; pre-existing lines lacking

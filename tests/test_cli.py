@@ -3778,6 +3778,10 @@ def test_import_gmail_bar_wiring_consumes_seam_with_merged_retries(
     assert rec.pulses == 2  # one liveness pulse per stub
     assert rec.closes == 1
     assert seen[0]["command"] == "import-gmail" and seen[0]["determinate"] is False
+    # the flag itself must reach the gate (mutation pin: hard-coding
+    # enabled=False at the call site reddens this — the headline behaviour
+    # of the ticket, never trusted to the gate's own unit tests alone)
+    assert seen[0]["enabled"] is True and seen[0]["verbose"] == 0
 
 
 def test_import_gmail_bar_closed_once_on_failed_run(
@@ -3871,6 +3875,37 @@ def test_import_gyb_bar_wiring_gets_exact_total(
     assert rec.pulses == 1
     assert rec.closes == 1
     assert seen[0]["command"] == "import-gyb" and seen[0]["determinate"] is True
+    assert seen[0]["enabled"] is True  # the flag reaches the gate (twin pin)
+
+
+def test_import_gmail_progress_forwards_verbosity_to_the_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the -v suppression is the GATE's job (unit-pinned in test_progress);
+    # what the CLI owes is honest forwarding: under `-v --progress` the
+    # factory must be called with verbose=1 so the gate can downgrade.
+    # Mutation pin: hard-coding verbose=0 at the call site reddens this.
+    # (The recorder stands in for the bar itself — the real gate would have
+    # returned None here; this test pins only the kwargs the call site
+    # hands it.)
+    import gmail_labeler.cli as cli
+
+    monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
+    rec = _BarRecorder()
+    seen = _install_bar(monkeypatch, rec)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gmail",
+            "--config",
+            str(_import_gmail_cfg(tmp_path)),
+            "-v",
+            "--progress",
+        ],
+    )
+    assert result.exit_code == 0
+    assert seen[0]["enabled"] is True and seen[0]["verbose"] == 1
 
 
 def test_import_gyb_bar_closed_once_on_aborted_run(

@@ -34,6 +34,29 @@ class _BoomStream(io.TextIOBase):
         return True
 
 
+class _FlipStream(io.TextIOBase):
+    """Healthy writes until armed, then every write dies with EPIPE — the
+    `… 2>&1 | head` that closes AFTER the bar started (the guard's primary
+    real-world scenario, distinct from death-at-start)."""
+
+    def __init__(self) -> None:
+        self.armed = False
+        self.attempts = 0
+        self.text = io.StringIO()
+
+    def write(self, s: str) -> int:
+        self.attempts += 1
+        if self.armed:
+            raise BrokenPipeError(32, "EPIPE")
+        return self.text.write(s)
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return True
+
+
 def _tty_console(stream: TextIO) -> Console:
     # width pinned: the counter line must render whole for the substring
     # pins (rich would soft-wrap it at the 80-col fallback)
@@ -220,6 +243,39 @@ def test_broken_pipe_closes_the_bar_permanently() -> None:
     bar.pulse()
     bar.close()
     assert boom.attempts == first_census  # nothing attempted after the close
+
+
+def _flip_update(bar: ProgressBar, n: int) -> None:
+    bar.update(
+        scanned=n,
+        written=n,
+        skipped_present=0,
+        skipped_draft_chat=0,
+        retried=0,
+        failed=0,
+    )
+
+
+def test_broken_pipe_mid_run_closes_the_bar_permanently() -> None:
+    # the guard's PRIMARY scenario: a pipe that dies after the bar started
+    # (the `… 2>&1 | head` case). The mid-run except-paths in update/pulse
+    # must eat the EPIPE, stop all further attempts, and raise nothing —
+    # mutation pin: retargeting either `except BrokenPipeError` reddens
+    # this (death-at-start alone leaves those lines unexecuted)
+    flip = _FlipStream()
+    now = [0.0]
+    bar = _bar(cast(TextIO, flip), clock=lambda: now[0])
+    _flip_update(bar, 1)  # renders healthy
+    assert "scanned=1" in flip.text.getvalue()
+    flip.armed = True
+    now[0] = 0.11  # past the throttle window: this update MUST write
+    _flip_update(bar, 2)  # dies mid-write, guard eats it and closes forever
+    census = flip.attempts
+    _flip_update(bar, 3)
+    bar.pulse()
+    bar.close()
+    assert flip.attempts == census  # nothing attempted after the close
+    assert "scanned=3" not in flip.text.getvalue()
 
 
 def test_bar_console_restores_the_pipe_error_rich_would_swallow() -> None:

@@ -355,6 +355,8 @@ def import_gyb(
     scanned rows, on the ``max_messages``-bound early return, and on stream
     completion (whatever the remainder), so operators see final counts before
     the summary — EXCEPT the ``max_messages <= 0`` no-op, which fires nothing.
+    A completion or bound fire equal to the last boundary fire is deduped (a
+    run at an exact page multiple renders once, not twice).
     ``on_row`` receives (message id, outcome) per row once the outcome is
     decided, from the shared ImportOutcome vocabulary: 'written', 'present'
     (skip-present, either the has()-pre-check or a concurrent put),
@@ -376,22 +378,28 @@ def import_gyb(
     db_path = gyb_root / DB_FILENAME
     root_resolved = gyb_root.resolve()
     total: int | None = None  # exact joined count, captured pre-stream
+    last_fired = -1  # scanned of the last fire: a run whose count is an
+    # exact page multiple must not double-render (completion vs boundary)
 
     def _fire_page() -> None:
-        # fresh value object per fire — no mutable-state leak to callbacks;
-        # total is set before the first row can fire (on_total runs inside
-        # the reader before any yield), so a fired snapshot is never totalless
-        if on_page is not None:
-            on_page(
-                GybProgressSnapshot(
-                    scanned=stats.scanned,
-                    written=stats.written,
-                    skipped_present=stats.skipped_present,
-                    skipped_draft_chat=stats.skipped_draft_chat,
-                    failed_count=len(stats.failed),
-                    total=total if total is not None else 0,
-                )
+        # fresh value object per fire — no mutable-state leak to callbacks.
+        # A totalless fire SKIPS rather than fabricating a 0 denominator:
+        # unreachable while on_total precedes every yield, but the
+        # never-a-faked-denominator principle stays local to the fire
+        nonlocal last_fired
+        if on_page is None or total is None or stats.scanned == last_fired:
+            return
+        last_fired = stats.scanned
+        on_page(
+            GybProgressSnapshot(
+                scanned=stats.scanned,
+                written=stats.written,
+                skipped_present=stats.skipped_present,
+                skipped_draft_chat=stats.skipped_draft_chat,
+                failed_count=len(stats.failed),
+                total=total,
             )
+        )
 
     def _capture_total(n: int) -> None:
         nonlocal total

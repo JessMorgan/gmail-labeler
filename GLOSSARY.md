@@ -238,7 +238,9 @@ _Avoid_: conflating it with the seam — the seam is the contract, the bar
 is one consumer of it.
 
 **Import Outcome**:
-The per-stub verdict of a Gmail Import: *Written* (durable in the Corpus),
+The per-stub verdict of an Import — Gmail Import or GYB Import (the GYB
+engine's row callback emits the same vocabulary, #62):
+*Written* (durable in the Corpus),
 *Present* (already there — the skip-present gate made retry harmless),
 *Policy Skip* (excluded at ingest by policy, e.g. draft/chat traffic),
 *Failed* (not durably recorded this run; reported by id).

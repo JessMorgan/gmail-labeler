@@ -911,7 +911,9 @@ def test_on_row_fires_before_page_fire_within_boundary_row(tmp_path: Path) -> No
     )
     assert order.count("row") == _GYB_PAGE_ROWS
     assert order[:_GYB_PAGE_ROWS] == ["row"] * _GYB_PAGE_ROWS
-    assert order[_GYB_PAGE_ROWS:] == ["page", "page"]  # boundary + completion
+    # ONE page fire: the completion snapshot dedupes against the same-count
+    # boundary fire (exact-multiple runs render once, not twice)
+    assert order[_GYB_PAGE_ROWS:] == ["page"]
 
 
 def test_raising_progress_callbacks_propagate(tmp_path: Path) -> None:

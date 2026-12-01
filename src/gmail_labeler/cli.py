@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import typer
+from rich.console import Console
 
 from .attribution import SIDECAR_FILTERS, SIDECAR_LABELS, parse_attribution
 from .gmail_import import DEFAULT_QUERY
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
         ImportOutcome,
         ProgressSnapshot,
     )
+    from .gyb_import import GybProgressSnapshot
     from .label_sync import FullResyncStats, SyncStats
 
 app = typer.Typer(
@@ -215,6 +218,19 @@ def make_guarded_emit() -> Callable[[str], None]:
     return emit
 
 
+class _QuietConsole(Console):
+    """A rich Console that never exits on a dead pipe.
+
+    rich's default ``on_broken_pipe`` dup2s /dev/null over stdout and
+    raises SystemExit(1) — a dying terminal would kill the run with an
+    empty stdout, the exact guarantee #61 established and #62's docs
+    repeat. This subclass sets ``quiet`` and returns instead: the bar
+    stops rendering, the run continues to its typed outcome."""
+
+    def on_broken_pipe(self) -> None:
+        self.quiet = True
+
+
 class _ProgressBar:
     """Live single-task bar on STDERR (#62) — the Progress Seam's rendering
     consumer. Built only when the caller's gate says the bar is wanted
@@ -226,7 +242,6 @@ class _ProgressBar:
     machine-parseable contract."""
 
     def __init__(self, command: str, total: int | None) -> None:
-        from rich.console import Console
         from rich.progress import (
             BarColumn,
             Progress,
@@ -235,7 +250,7 @@ class _ProgressBar:
             TimeElapsedColumn,
         )
 
-        self._console = Console(stderr=True)
+        self._console = _QuietConsole(stderr=True)
         self._progress = Progress(
             TextColumn("[bold]{task.description}"),
             BarColumn(),
@@ -243,6 +258,7 @@ class _ProgressBar:
             TimeElapsedColumn(),
             console=self._console,
             refresh_per_second=10,
+            transient=True,
         )
         self._task_id = self._progress.add_task(command, total=total)
         self._progress.start()
@@ -254,29 +270,31 @@ class _ProgressBar:
         if self._closed:
             return
         try:
-            kwargs: dict = {"completed": completed, "description": description}
             if total is not None:
-                kwargs["total"] = total
-            self._progress.update(self._task_id, **kwargs)
+                self._progress.update(
+                    self._task_id,
+                    completed=completed,
+                    description=description,
+                    total=total,
+                )
+            else:
+                self._progress.update(
+                    self._task_id, completed=completed, description=description
+                )
         except BrokenPipeError:
             self._closed = True
 
     def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
-        with contextlib.suppress(BrokenPipeError):
+        with contextlib.suppress(BrokenPipeError, SystemExit):
             self._progress.stop()
 
 
-def _progress_bar_wanted(verbose: int) -> bool:
+def _progress_bar_wanted(verbose: int, as_json: bool = False) -> bool:
     """The bar's gate (#62): opt-in flag, TTY stderr, no -v/-vv (explicit
-    progress lines win and keep rendering), no --json path (neither
-    command has one today — the check is kept for the contract's sake).
-    Silent downgrade: the caller runs the command normally with no bar."""
-    import sys
-
-    if verbose >= 1:
+    progress lines win and keep rendering), no --json path. Silent
+    downgrade: the caller runs the command normally with no bar."""
+    if verbose >= 1 or as_json:
         return False
     return sys.stderr.isatty()
 
@@ -480,7 +498,7 @@ def dataset_import_gmail(
     # active — explicit progress lines win and keep rendering.
     bar = (
         _ProgressBar("import-gmail", total=None)
-        if progress and _progress_bar_wanted(verbose)
+        if progress and _progress_bar_wanted(verbose, as_json=False)
         else None
     )
 
@@ -490,9 +508,6 @@ def dataset_import_gmail(
         bar.update(
             snap.scanned,
             f"import-gmail scanned={snap.scanned} written={snap.written} "
-            f"skipped_present={snap.skipped_present} "
-            f"skipped_draft_chat={snap.skipped_draft_chat} "
-            f"retried={snap.retried_total(bootstrap.retried)} "
             f"failed={snap.failed_count}",
         )
 
@@ -610,23 +625,22 @@ def dataset_import_gyb(
     # when stderr is not a TTY; stdout and exit codes are unchanged.
     bar = (
         _ProgressBar("import-gyb", total=None)
-        if progress and _progress_bar_wanted(0)
+        # import-gyb has no -v/-vv flag, so verbose is always 0
+        if progress and _progress_bar_wanted(0, as_json=False)
         else None
     )
 
-    def _bar_update(snap) -> None:
+    def _bar_update(snap: GybProgressSnapshot) -> None:
         if bar is None:
             return
         bar.update(
             snap.scanned,
             f"import-gyb scanned={snap.scanned}/{snap.total} "
-            f"written={snap.written} skipped_present={snap.skipped_present} "
-            f"skipped_draft_chat={snap.skipped_draft_chat} "
-            f"failed={snap.failed_count}",
+            f"written={snap.written} failed={snap.failed_count}",
             total=snap.total,
         )
 
-    def _bar_row(message_id: str, snap) -> None:
+    def _bar_row(message_id: str, snap: GybProgressSnapshot) -> None:
         _bar_update(snap)
 
     try:

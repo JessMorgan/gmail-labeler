@@ -3627,7 +3627,26 @@ def test_import_gmail_progress_bar_renders_to_stderr(
     import gmail_labeler.cli as cli
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
+    monkeypatch.setattr(
+        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
+    )
+    from rich.progress import Progress
+
+    started: list = []
+    updated: list = []
+    real_start = Progress.start
+    real_update = Progress.update
+
+    def spy_start(self):
+        started.append(1)
+        return real_start(self)
+
+    def spy_update(self, task_id, **kwargs):
+        updated.append(1)
+        return real_update(self, task_id, **kwargs)
+
+    monkeypatch.setattr(Progress, "start", spy_start)
+    monkeypatch.setattr(Progress, "update", spy_update)
     result = runner.invoke(
         app,
         [
@@ -3640,8 +3659,8 @@ def test_import_gmail_progress_bar_renders_to_stderr(
     )
     assert result.exit_code == 0
     assert result.stdout == _PROGRESS_SUMMARY
-    assert "import-gmail scanned=" in result.stderr
-    assert "written=" in result.stderr
+    # the bar was started and updated (transient: the frame is erased at close)
+    assert started and updated
 
 
 def test_import_gmail_progress_bar_suppressed_with_verbose(
@@ -3651,7 +3670,9 @@ def test_import_gmail_progress_bar_suppressed_with_verbose(
     import gmail_labeler.cli as cli
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
+    monkeypatch.setattr(
+        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
+    )
     result = runner.invoke(
         app,
         [
@@ -3678,7 +3699,9 @@ def test_import_gmail_progress_bar_broken_pipe_closes_permanently(
     import gmail_labeler.cli as cli
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
+    monkeypatch.setattr(
+        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
+    )
 
     from rich.progress import Progress
 
@@ -3713,23 +3736,46 @@ def test_import_gyb_progress_bar_renders_to_stderr(
         f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
+    monkeypatch.setattr(
+        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
+    )
+    from rich.progress import Progress
+
+    started: list = []
+    updated: list = []
+    real_start = Progress.start
+    real_update = Progress.update
+
+    def spy_start(self):
+        started.append(1)
+        return real_start(self)
+
+    def spy_update(self, task_id, **kwargs):
+        updated.append(1)
+        return real_update(self, task_id, **kwargs)
+
+    monkeypatch.setattr(Progress, "start", spy_start)
+    monkeypatch.setattr(Progress, "update", spy_update)
     result = runner.invoke(
         app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
     )
     assert result.exit_code == 0
     assert "written=1" in result.stdout
-    assert "import-gyb scanned=" in result.stderr
-    assert "/1" in result.stderr  # determinate total (exact msg-db row count)
+    # the bar was started and updated (transient: the frame is erased at close)
+    assert started and updated
 
 
 def test_import_gyb_progress_bar_suppressed_when_not_tty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # the gate's first leg for gyb: not a TTY -> no bar, run unchanged
-    import sys
+    # (the real gate is pinned by the direct gate test; CliRunner's stderr
+    # is never a TTY, so the gate is monkeypatched to simulate the leg)
+    import gmail_labeler.cli as cli
 
-    monkeypatch.setattr(sys.stderr, "isatty", lambda: False)
+    monkeypatch.setattr(
+        cli, "_progress_bar_wanted", lambda verbose, as_json=False: False
+    )
     gyb = _gyb_fixture(tmp_path)
     cfg = tmp_path / "config.toml"
     cfg.write_text(

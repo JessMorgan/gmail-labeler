@@ -771,10 +771,10 @@ def test_on_page_fires_at_start_and_end_with_exact_total(tmp_path: Path) -> None
         CorpusStore(tmp_path / "corpus"),
         on_page=snaps.append,
     )
-    # start + end: two fires, total exact at both, counts monotonic
+    # first-row + end: two fires, total exact at both, counts monotonic
     assert len(snaps) == 2
     assert snaps[0].total == 2
-    assert snaps[0].scanned == 0
+    assert snaps[0].scanned == 1
     assert snaps[1].total == 2
     assert snaps[1].scanned == 2
     assert snaps[1].written == 2

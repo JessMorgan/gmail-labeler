@@ -129,9 +129,9 @@ resultSizeEstimate; suppressed silently when stderr is not a TTY, when
 `-v`/`-vv` is active — explicit progress lines win — or on `--json` output
 paths; stdout and exit codes are unchanged). stdout and exit
 codes are unchanged at every level: on the progress channel — the
-`-v`/`-vv` lines and this import's own failure list — a dead stderr
-pipe costs the echoes, never the run or its typed exit, and failure-list
-ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
+`-v`/`-vv` lines, the `--progress` bar, and this import's own failure
+list — a dead stderr pipe costs the echoes, never the run or its typed
+exit, and failure-list ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
 out of the import — with Additive-only + skip-present and the append-only
 corpus, including them would be a permanent one-way door. Exclusion is
 two-layer: the query carries the documented `-in:draft` token, and the ingest

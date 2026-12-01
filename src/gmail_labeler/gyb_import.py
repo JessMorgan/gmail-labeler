@@ -185,28 +185,11 @@ def _keep_label(name: str, system_labels_extra: frozenset[str]) -> bool:
     )
 
 
-def gyb_row_count(db_path: Path) -> int:
-    """Exact msg-db row count — the one determinate total the GYB bar has.
-
-    Only called when progress callbacks are wired (opt-in); the default
-    path never pays the extra read. Read-only, same URI discipline as
-    read_gyb_index; a missing/unreadable DB is the same typed abort."""
-    if not db_path.is_file():
-        raise GybImportError(f"backup database missing or not a file: {db_path}")
-    try:
-        con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error as e:
-        raise GybImportError(f"database unreadable ({type(e).__name__})") from None
-    try:
-        return con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-    except sqlite3.Error as e:
-        raise GybImportError(f"database read failed ({type(e).__name__})") from None
-    finally:
-        con.close()
-
-
 def read_gyb_index(
-    db_path: Path, *, system_labels_extra: frozenset[str] = frozenset()
+    db_path: Path,
+    *,
+    system_labels_extra: frozenset[str] = frozenset(),
+    total_out: list[int] | None = None,
 ) -> Iterator[GybRow]:
     """Stream the backup index ordered by the RAW stamp (on non-UTC backup
     machines that ordering is the machine's local clock, and rows can
@@ -242,6 +225,11 @@ def read_gyb_index(
         con.isolation_level = None  # autocommit; we drive the transaction
         con.execute("BEGIN")
         total = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        if total_out is not None:
+            # the exact total rides the SAME read snapshot as the rows —
+            # a live writer cannot make the bar's total disagree with the
+            # streamed rows (#62)
+            total_out.append(total)
         joined = con.execute(
             "SELECT COUNT(DISTINCT m.message_num) FROM messages m"
             " JOIN uids u ON u.message_num = m.message_num"
@@ -355,7 +343,8 @@ def import_gyb(
         return stats  # explicit no-op, same boundary as the Gmail import
     db_path = gyb_root / DB_FILENAME
     root_resolved = gyb_root.resolve()
-    total = gyb_row_count(db_path) if (on_page is not None or on_row is not None) else 0
+    total_out: list[int] = []
+    callbacks_wired = on_page is not None or on_row is not None
 
     def _fire_page() -> None:
         # fresh value object per fire — no mutable-state leak to callbacks
@@ -367,7 +356,7 @@ def import_gyb(
                     skipped_present=stats.skipped_present,
                     skipped_draft_chat=stats.skipped_draft_chat,
                     failed_count=len(stats.failed),
-                    total=total,
+                    total=total_out[0] if total_out else 0,
                 )
             )
 
@@ -381,15 +370,24 @@ def import_gyb(
                     skipped_present=stats.skipped_present,
                     skipped_draft_chat=stats.skipped_draft_chat,
                     failed_count=len(stats.failed),
-                    total=total,
+                    total=total_out[0] if total_out else 0,
                 ),
             )
 
-    _fire_page()  # loop start: the bar learns the exact total up front
+    page_fired = False
     try:
-        for row in read_gyb_index(db_path, system_labels_extra=system_labels_extra):
+        for row in read_gyb_index(
+            db_path,
+            system_labels_extra=system_labels_extra,
+            total_out=total_out if callbacks_wired else None,
+        ):
             stats.scanned += 1
             mid = row.id.lower()  # ids normalize to lowercase (import-gmail too)
+            if not page_fired:
+                # the total is known once the first row is yielded — the
+                # bar learns the exact total up front (#62)
+                _fire_page()
+                page_fired = True
             if store.has(mid):
                 # skip-present FIRST (invariant #2's corpus twin): a resume
                 # run answers from the id-set before any policy or path

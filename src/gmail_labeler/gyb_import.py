@@ -118,8 +118,8 @@ class GybProgressSnapshot:
     are metadata, never content (invariant #5), so the engine stays I/O-free
     (CODING-STANDARDS: pure core, bounded adapters print). ``total`` is the
     exact msg-db row count (the one determinate total this source has); it
-    is 0 only when the caller wired no callbacks (the default path skips
-    the append)."""
+    is 0 when the caller wired no callbacks or the run aborted before the
+    count landed (the default path skips the append)."""
 
     scanned: int
     written: int

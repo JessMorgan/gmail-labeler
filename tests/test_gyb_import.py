@@ -747,7 +747,7 @@ def test_import_gyb_never_births_a_cursor(tmp_path: Path) -> None:
 # ---- #62 progress callbacks (seam: engine on_page/on_row) ----
 
 
-def test_import_gyb_progress_callbacks_default_to_none(tmp_path: Path) -> None:
+def test_import_gyb_progress_callbacks_default_to_none() -> None:
     # #62: the seam is opt-in AT THE SIGNATURE — a non-None default would
     # wire a renderer into every caller without asking
     import inspect

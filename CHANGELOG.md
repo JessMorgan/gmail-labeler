@@ -19,7 +19,7 @@ does not ship releases yet.
   per fire, no bodies/subjects — message ids ride the row callback's
   separate argument). Suppression is silent downgrade: no bar, no error,
   when stderr is not a TTY, when `-v`/`-vv` is active (explicit progress
-  lines win). Free-axis decisions:
+  lines win, import-gmail only). Free-axis decisions:
   - Transient bar (closes at run end) — the stdout summary line stays the
     machine-parseable contract; a permanent bar would double-report.
   - Refresh throttle: rich's `refresh_per_second=10` — smooth enough to

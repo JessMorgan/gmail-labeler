@@ -235,11 +235,12 @@ class _ProgressBar:
     """Live single-task bar on STDERR (#62) — the Progress Seam's rendering
     consumer. Built only when the caller's gate says the bar is wanted
     (TTY stderr, no -v/-vv); the engine stays I/O-free and hands frozen
-    snapshots here. Callbacks must not raise — the first BrokenPipeError
-    permanently closes the bar (mirrors #61's guarded emit); any other
-    error propagates fail-loud. Transient: the bar closes at the end of
-    the run and the stdout summary line stays the machine-parseable
-    contract."""
+    snapshots here. Callbacks must not raise — rich's _check_buffer
+    swallows EPIPE and calls on_broken_pipe() (our quiet override), so
+    the bar stops rendering and the run continues to its typed outcome
+    (mirrors #61's guarded emit); any other error propagates fail-loud.
+    Transient: the bar closes at the end of the run and the stdout summary
+    line stays the machine-parseable contract."""
 
     def __init__(self, command: str, total: int | None) -> None:
         from rich.progress import (
@@ -271,20 +272,17 @@ class _ProgressBar:
     ) -> None:
         if self._closed:
             return
-        try:
-            if total is not None:
-                self._progress.update(
-                    self._task_id,
-                    completed=completed,
-                    description=description,
-                    total=total,
-                )
-            else:
-                self._progress.update(
-                    self._task_id, completed=completed, description=description
-                )
-        except BrokenPipeError:
-            self._closed = True
+        if total is not None:
+            self._progress.update(
+                self._task_id,
+                completed=completed,
+                description=description,
+                total=total,
+            )
+        else:
+            self._progress.update(
+                self._task_id, completed=completed, description=description
+            )
 
     def close(self) -> None:
         self._closed = True
@@ -293,9 +291,9 @@ class _ProgressBar:
 
 
 def _progress_bar_wanted(verbose: int) -> bool:
-    """The bar's gate (#62): opt-in flag, TTY stderr, no -v/-vv (explicit
-    progress lines win and keep rendering). Silent downgrade: the caller
-    runs the command normally with no bar."""
+    """The bar's gate (#62): TTY stderr, no -v/-vv (explicit progress lines
+    win and keep rendering). The opt-in flag is checked at the call sites.
+    Silent downgrade: the caller runs the command normally with no bar."""
     if verbose >= 1:
         return False
     return sys.stderr.isatty()
@@ -505,7 +503,9 @@ def dataset_import_gmail(
     )
 
     def _bar_update(snap: ProgressSnapshot) -> None:
-        assert bar is not None  # wired only when bar exists
+        # wired only when bar exists (the call site passes the callback
+        # only when bar is truthy); the assert is a contract, not a guard
+        assert bar is not None
         bar.update(
             snap.scanned,
             f"import-gmail scanned={snap.scanned} written={snap.written} "
@@ -633,7 +633,9 @@ def dataset_import_gyb(
     )
 
     def _bar_update(snap: GybProgressSnapshot) -> None:
-        assert bar is not None  # wired only when bar exists
+        # wired only when bar exists (the call site passes the callback
+        # only when bar is truthy); the assert is a contract, not a guard
+        assert bar is not None
         bar.update(
             snap.scanned,
             f"import-gyb scanned={snap.scanned}/{snap.total} "

@@ -3627,9 +3627,7 @@ def test_import_gmail_progress_bar_renders_to_stderr(
     import gmail_labeler.cli as cli
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(
-        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
-    )
+    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
     from rich.progress import Progress
 
     started: list = []
@@ -3707,9 +3705,7 @@ def test_import_gmail_progress_bar_broken_pipe_closes_permanently(
     import gmail_labeler.cli as cli
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(
-        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
-    )
+    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
 
     from rich.progress import Progress
 
@@ -3752,9 +3748,7 @@ def test_import_gyb_progress_bar_renders_to_stderr(
         f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
-    )
+    monkeypatch.setattr(cli, "_progress_bar_wanted", lambda verbose: True)
     from rich.progress import Progress
 
     started: list = []
@@ -3785,13 +3779,7 @@ def test_import_gyb_progress_bar_suppressed_when_not_tty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # the gate's first leg for gyb: not a TTY -> no bar, run unchanged
-    # (the real gate is pinned by the direct gate test; CliRunner's stderr
-    # is never a TTY, so the gate is monkeypatched to simulate the leg)
-    import gmail_labeler.cli as cli
-
-    monkeypatch.setattr(
-        cli, "_progress_bar_wanted", lambda verbose, as_json=False: False
-    )
+    # (CliRunner's stderr is never a TTY, so the real gate returns False)
     gyb = _gyb_fixture(tmp_path)
     cfg = tmp_path / "config.toml"
     cfg.write_text(
@@ -3807,16 +3795,13 @@ def test_import_gyb_progress_bar_suppressed_when_not_tty(
 
 def test_quiet_console_on_broken_pipe_sets_quiet_and_returns() -> None:
     # the MAJOR fix: rich's default on_broken_pipe dup2s /dev/null over
-    # stdout and raises SystemExit(1); _QuietConsole sets quiet and returns
+    # stdout and raises SystemExit(1); the production _QuietConsole sets
+    # quiet and returns — tested directly, not a local copy
     import sys
 
-    from rich.console import Console
+    import gmail_labeler.cli as cli
 
-    class _QuietConsole(Console):
-        def on_broken_pipe(self) -> None:
-            self.quiet = True
-
-    console = _QuietConsole(stderr=True, force_terminal=True)
+    console = cli._QuietConsole(stderr=True, force_terminal=True)
     stdout_fd = sys.stdout.fileno()
     console.on_broken_pipe()  # must not raise
     assert console.quiet is True

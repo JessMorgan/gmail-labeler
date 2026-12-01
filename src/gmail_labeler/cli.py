@@ -218,15 +218,28 @@ def make_guarded_emit() -> Callable[[str], None]:
     return emit
 
 
+class _QuietConsole(Console):
+    """A rich Console that never exits on a dead pipe.
+
+    rich's default ``on_broken_pipe`` dup2s /dev/null over stdout and
+    raises SystemExit(1) — a dying terminal would kill the run with an
+    empty stdout, the exact guarantee #61 established and #62's docs
+    repeat. This subclass sets ``quiet`` and returns instead: the bar
+    stops rendering, the run continues to its typed outcome."""
+
+    def on_broken_pipe(self) -> None:
+        self.quiet = True
+
+
 class _ProgressBar:
     """Live single-task bar on STDERR (#62) — the Progress Seam's rendering
     consumer. Built only when the caller's gate says the bar is wanted
-    (TTY stderr, no -v/-vv, no --json); the engine stays I/O-free and hands
-    frozen snapshots here. Callbacks must not raise — the first
-    BrokenPipeError permanently closes the bar (mirrors #61's guarded
-    emit); any other error propagates fail-loud. Transient: the bar closes
-    at the end of the run and the stdout summary line stays the
-    machine-parseable contract."""
+    (TTY stderr, no -v/-vv); the engine stays I/O-free and hands frozen
+    snapshots here. Callbacks must not raise — the first BrokenPipeError
+    permanently closes the bar (mirrors #61's guarded emit); any other
+    error propagates fail-loud. Transient: the bar closes at the end of
+    the run and the stdout summary line stays the machine-parseable
+    contract."""
 
     def __init__(self, command: str, total: int | None) -> None:
         from rich.progress import (
@@ -237,19 +250,6 @@ class _ProgressBar:
             TimeElapsedColumn,
         )
 
-        class _QuietConsole(Console):
-            """A rich Console that never exits on a dead pipe.
-
-            rich's default ``on_broken_pipe`` dup2s /dev/null over stdout
-            and raises SystemExit(1) — a dying terminal would kill the run
-            with an empty stdout, the exact guarantee #61 established and
-            #62's docs repeat. This subclass sets ``quiet`` and returns
-            instead: the bar stops rendering, the run continues to its
-            typed outcome."""
-
-            def on_broken_pipe(self) -> None:
-                self.quiet = True
-
         self._console = _QuietConsole(stderr=True)
         self._progress = Progress(
             TextColumn("[bold]{task.description}"),
@@ -259,6 +259,8 @@ class _ProgressBar:
             console=self._console,
             refresh_per_second=10,
             transient=True,
+            redirect_stdout=False,
+            redirect_stderr=False,
         )
         self._task_id = self._progress.add_task(command, total=total)
         self._progress.start()
@@ -290,11 +292,11 @@ class _ProgressBar:
             self._progress.stop()
 
 
-def _progress_bar_wanted(verbose: int, as_json: bool = False) -> bool:
+def _progress_bar_wanted(verbose: int) -> bool:
     """The bar's gate (#62): opt-in flag, TTY stderr, no -v/-vv (explicit
-    progress lines win and keep rendering), no --json path. Silent
-    downgrade: the caller runs the command normally with no bar."""
-    if verbose >= 1 or as_json:
+    progress lines win and keep rendering). Silent downgrade: the caller
+    runs the command normally with no bar."""
+    if verbose >= 1:
         return False
     return sys.stderr.isatty()
 
@@ -498,17 +500,17 @@ def dataset_import_gmail(
     # active — explicit progress lines win and keep rendering.
     bar = (
         _ProgressBar("import-gmail", total=None)
-        if progress and _progress_bar_wanted(verbose, as_json=False)
+        if progress and _progress_bar_wanted(verbose)
         else None
     )
 
     def _bar_update(snap: ProgressSnapshot) -> None:
-        if bar is None:
-            return
+        assert bar is not None  # wired only when bar exists
         bar.update(
             snap.scanned,
             f"import-gmail scanned={snap.scanned} written={snap.written} "
-            f"failed={snap.failed_count}",
+            f"failed={snap.failed_count} "
+            f"retried={snap.retried_total(bootstrap.retried)}",
         )
 
     on_page = _page_line if verbose >= 1 else (_bar_update if bar else None)
@@ -626,13 +628,12 @@ def dataset_import_gyb(
     bar = (
         _ProgressBar("import-gyb", total=None)
         # import-gyb has no -v/-vv flag, so verbose is always 0
-        if progress and _progress_bar_wanted(0, as_json=False)
+        if progress and _progress_bar_wanted(0)
         else None
     )
 
     def _bar_update(snap: GybProgressSnapshot) -> None:
-        if bar is None:
-            return
+        assert bar is not None  # wired only when bar exists
         bar.update(
             snap.scanned,
             f"import-gyb scanned={snap.scanned}/{snap.total} "

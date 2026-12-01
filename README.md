@@ -131,7 +131,9 @@ codes are unchanged). stdout and exit
 codes are unchanged at every level: on the progress channel — the
 `-v`/`-vv` lines, the `--progress` bar, and this import's own failure
 list — a dead stderr pipe costs the echoes, never the run or its typed
-exit, and failure-list ids print in store-key (lowercase) form. DRAFT and CHAT are deliberately
+exit, and failure-list ids print in store-key (lowercase) form. (A
+terminal that disappears mid-run is generic Python behaviour — the
+process exits 120 at shutdown flush — not a #62 regression.) DRAFT and CHAT are deliberately
 out of the import — with Additive-only + skip-present and the append-only
 corpus, including them would be a permanent one-way door. Exclusion is
 two-layer: the query carries the documented `-in:draft` token, and the ingest

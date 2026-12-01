@@ -198,7 +198,12 @@ def read_gyb_index(
     opened read-only; a malformed schema is
     a loud abort, not a silent partial read. Labels are returned as a
     SORTED, DEDUPED set (byte-stable records; GYB's own storage carries no
-    meaningful label ordering, and SQLite aggregate order is arbitrary)."""
+    meaningful label ordering, and SQLite aggregate order is arbitrary).
+
+    ``total_out`` (optional): when provided, the exact msg-db row count is
+    appended to the list inside the SAME read snapshot as the row cursor —
+    a live writer cannot make the bar's total disagree with the streamed
+    rows. The default path passes None and skips the append."""
     if not db_path.is_file():
         # typed like every other unreadable backup (a DIRECTORY named
         # msg-db.sqlite says 'not a file' honestly; the CLI pre-check stays)

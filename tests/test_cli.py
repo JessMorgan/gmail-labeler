@@ -3866,6 +3866,38 @@ def test_import_gyb_progress_renders_determinate_bar(
     assert "████████████████████" in last  # full bar (20 blocks)
 
 
+def test_import_gyb_progress_bounded_total_reads_1_of_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # --max-messages caps the determinate total (min of two exact
+    # counts): a bounded smoke run reads 1/1, not 1/2 — the bar's
+    # status is about the WORK THIS RUN WILL DO, still never a fake.
+    gyb = _gyb_two_rows(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    _tty_on(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "dataset",
+            "import-gyb",
+            "--config",
+            str(cfg),
+            "--progress",
+            "--max-messages",
+            "1",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "scanned=1" in result.stdout
+    last = _last_bar_frame(result.stderr)
+    assert "1/1" in last
+    assert "100%" in last
+
+
 def test_import_gyb_progress_suppressed_when_not_a_tty(
     tmp_path: Path,
 ) -> None:

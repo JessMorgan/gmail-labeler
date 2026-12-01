@@ -40,8 +40,22 @@ import time
 from collections.abc import Callable
 
 _BAR_WIDTH = 20
-_FILL = "█"
-_EMPTY = "░"
+
+
+def _glyphs_for(encoding: str | None) -> tuple[str, str]:
+    """The (fill, empty) glyph pair for the TARGET stream's encoding:
+    the bar renders only on a TTY stderr, but a non-UTF-8 locale
+    (e.g. C/POSIX → encoding "ascii", errors=backslashreplace) would
+    render literal ``\\u2588`` escapes — an ASCII pair keeps the bar
+    legible there. A None encoding (detached streams) is unknown, so
+    the block pair is kept (the pre-fallback behavior)."""
+    if encoding is not None:
+        try:
+            "█░".encode(encoding, errors="strict")
+            return "█", "░"
+        except (UnicodeEncodeError, LookupError):
+            return "#", "-"
+    return "█", "░"
 
 
 class LiveBar:
@@ -51,9 +65,11 @@ class LiveBar:
     caller's callbacks hand it (``tick(**counts)``) and formats one
     line; the ``writer`` (the CLI adapter's guarded stderr raw channel,
     #61 semantics) does the writing, and the ``clock`` (injectable;
-    defaults to ``time.monotonic``) drives the refresh throttle. A
-    raising writer is NOT caught here (fail-loud — see module
-    docstring).
+    defaults to ``time.monotonic``) drives the refresh throttle. The
+    ``encoding`` (the target stream's encoding; the CLI passes
+    ``sys.stderr.encoding``) selects the glyph pair so the bar is never
+    garbled on a non-UTF-8 TTY. A raising writer is NOT caught here
+    (fail-loud — see module docstring).
     """
 
     def __init__(
@@ -66,6 +82,7 @@ class LiveBar:
         total: int | None = None,
         clock: Callable[[], float] | None = None,
         min_interval: float = 0.1,
+        encoding: str | None = None,
     ) -> None:
         self._writer = writer
         self._title = title
@@ -77,6 +94,7 @@ class LiveBar:
         self._counts: dict[str, int] = {name: 0 for name in fields}
         self._last: float | None = None
         self._visible_width = 0
+        self._fill, self._empty = _glyphs_for(encoding)
 
     def tick(self, **counts: int) -> None:
         """Merge fresh counts and redraw if the throttle allows.
@@ -115,9 +133,13 @@ class LiveBar:
             done = self._counts.get(self._progress_field, 0)
             # clamp: a backup writer racing the count query can make
             # scanned outpace the (lower) total — display caps at 100%
-            pct = min(100, round(100 * done / self._total))
             filled = min(_BAR_WIDTH, _BAR_WIDTH * done // self._total)
-            parts.append(f"[{_FILL * filled}{_EMPTY * (_BAR_WIDTH - filled)}]")
+            # the percent is derived FROM the glyph (one slot = 5%), so
+            # the bar and the number can never disagree (round(100·d/t)
+            # vs floor(20·d/t) could drift by ~1 slot)
+            pct = min(100, filled * 5)
+            glyph = f"[{self._fill * filled}{self._empty * (_BAR_WIDTH - filled)}]"
+            parts.append(glyph)
             parts.append(f"{pct}%")
             parts.append(f"{done}/{self._total}")
         parts.extend(f"{name}={self._counts[name]}" for name in self._fields)

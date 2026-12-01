@@ -72,10 +72,12 @@ def test_indeterminate_line_has_no_bar_glyph_or_percent() -> None:
 
 def _determinate_line(total: int, **counts: int) -> str:
     """The expected determinate frame, built from the glyph math (so the
-    assertion cannot drift on a miscounted block string)."""
+    assertion cannot drift on a miscounted block string). The percent is
+    derived FROM the glyph (one slot = 5%), so bar and number agree by
+    construction."""
     done = counts.get("scanned", 0)
     filled = min(20, 20 * done // total)
-    pct = min(100, round(100 * done / total))
+    pct = min(100, filled * 5)
     glyph = "█" * filled + "░" * (20 - filled)
     parts = ["import-x", f"[{glyph}]", f"{pct}%", f"{done}/{total}"]
     parts += [
@@ -151,6 +153,37 @@ def test_finish_without_any_tick_renders_the_zero_state() -> None:
     bar.finish()
     assert w.chunks[-1] == "\n"
     assert w.frames()[-1] == _determinate_line(3)
+
+
+def test_glyphs_fall_back_to_ascii_on_non_utf8_encoding() -> None:
+    # a non-UTF-8 TTY (C/POSIX, errors=backslashreplace) would render
+    # literal \u2588 escapes; the glyph pair falls back to ASCII so the
+    # bar stays legible
+    w, c = _Writer(), _Clock()
+    bar = LiveBar(
+        w,
+        title="import-x",
+        fields=("scanned",),
+        total=2,
+        clock=c,
+        encoding="ascii",
+    )
+    bar.tick(scanned=1)
+    line = w.frames()[0]
+    assert "[#" in line and "-" in line
+    assert "█" not in line and "░" not in line
+    # utf-8 and None (unknown encoding: trust the stream) keep blocks
+    for enc in ("utf-8", None):
+        w2, c2 = _Writer(), _Clock()
+        LiveBar(
+            w2,
+            title="import-x",
+            fields=("scanned",),
+            total=2,
+            clock=c2,
+            encoding=enc,
+        ).tick(scanned=1)
+        assert "█" in w2.frames()[0]
 
 
 def test_writes_are_raw_carriage_return_frames() -> None:

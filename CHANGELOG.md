@@ -38,7 +38,13 @@ does not ship releases yet.
   partial fraction, never a fake 100%; **(c) refresh throttle** — at
   most one redraw per 100 ms (injectable clock; first tick renders
   immediately, finish forces the last) so GYB's per-row `on_row` cannot
-  redraw the TTY per row; **(d) determinacy** — the import-gyb bar is
+  redraw the TTY per row; under `--max-messages` the determinate total
+  is capped at the bound (min of two exact counts — a bounded smoke run
+  reads 1/1, not 1/50000); the glyph pair falls back to ASCII
+  (`#`/`-`) when the target stream's encoding cannot encode it
+  (non-UTF-8 TTYs), and the printed percent is derived from the glyph
+  (one slot = 5%) so bar and number can never disagree; **(d)
+  determinacy** — the import-gyb bar is
   DETERMINATE (the exact msg-db row count, read by the adapter in one
   read-only `COUNT(*)` so the engine stays I/O-free; unreadable/foreign
   schema falls back to counters-only, and the engine's typed abort
@@ -46,7 +52,10 @@ does not ship releases yet.
   `resultSizeEstimate` is a slop estimate — no bar glyph, no percent,
   never fake determinism); the bar's displayable retry total comes ONLY
   from `ProgressSnapshot.retried_total()` with the caller's bootstrap
-  retries (never a hand-rolled offset); **(e) post-run summary** — the
+  retries (never a hand-rolled offset); the determinate line prints the
+  scanned count both as the bar status (`N/total`) and in the uniform
+  counter list (`scanned=N`) on purpose — the counter list stays
+  byte-identical across both bars; **(e) post-run summary** — the
   bar's final state stays a permanent stderr line (the stdout summary
   remains the machine contract). (ticket #62)
 - `dataset import-gmail` progress: opt-in `-v` prints per-page summaries and

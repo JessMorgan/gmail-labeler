@@ -204,16 +204,21 @@ def _write_stderr(chunk: str) -> None:
 class _GuardedErrStream:
     """One closed flag per run-owned stderr surface — the #61
     make_guarded_emit semantics, extended with the #62 bar's raw writes.
-    A report's progress lines (or bar), its failure list, and its error
-    echoes share ONE instance so they agree on whether the pipe is dead
-    (the standalone command and the composite gmail pass each own their
-    own). The FIRST BrokenPipeError from ANY write (echo or raw) — e.g.
-    `dataset import-gmail --progress 2>&1 | head` — permanently closes
-    the channel (#52's guard-precedence style: the first failure decides;
-    no repeated attempts against a dead pipe, no spam, no traceback) and
-    the run continues to its typed outcome. Callback safety is the
-    ADAPTER's duty (engine contract: callbacks must not raise); any
-    OTHER write error (ENOSPC) is a real defect and propagates fail-loud.
+    Everything ROUTED THROUGH one instance agrees on whether the pipe is
+    dead: the progress lines (or the #62 bar's raw writes), and — when
+    the bar is ACTIVE — the run's error echoes and NOTE lines, all share
+    ONE instance (the standalone command and the composite gmail pass
+    each own their own; import-gmail's failure list is always routed
+    through it — the #61 posture). When the bar is inactive, those
+    echoes keep the base #61 plain posture (byte-identical). The FIRST
+    BrokenPipeError from ANY write routed through the stream (echo or
+    raw) — e.g. `dataset import-gmail --progress 2>&1 | head` —
+    permanently closes the channel (#52's guard-precedence style: the
+    first failure decides; no repeated attempts against a dead pipe, no
+    spam, no traceback) and the run continues to its typed outcome.
+    Callback safety is the ADAPTER's duty (engine contract: callbacks
+    must not raise); any OTHER write error (ENOSPC) is a real defect
+    and propagates fail-loud.
     """
 
     def __init__(self) -> None:
@@ -459,10 +464,12 @@ def dataset_import_gmail(
     # typed exit.
     #
     # Callback safety is the ADAPTER's duty (engine contract: callbacks
-    # must not raise): ONE _GuardedErrStream instance guards the whole
-    # stderr surface of this run — progress lines (or the #62 bar's raw
-    # writes), the error echoes, AND the post-run failure list share its
-    # closed flag (guard semantics in the class's docstring).
+    # must not raise): ONE _GuardedErrStream instance guards this run's
+    # routed stderr surface — the progress lines (or the #62 bar's raw
+    # writes), the post-run failure list (always — the #61 posture), and
+    # the error echoes when the bar is active share its closed flag;
+    # with the bar inactive the error echoes keep the plain #61 posture
+    # (guard semantics in the class's docstring).
     from .progress_bar import LiveBar
 
     _stream = _GuardedErrStream()
@@ -488,6 +495,7 @@ def dataset_import_gmail(
                 "retried",
                 "failed",
             ),
+            encoding=sys.stderr.encoding,  # glyph pair for the target stream
         )
         if progress and verbose == 0 and _stderr_is_tty()
         else None
@@ -665,11 +673,18 @@ def dataset_import_gyb(
     # engine stays I/O-free); if that read is unavailable the bar falls
     # back to counters-only (never fake determinism). Suppression is a
     # SILENT DOWNGRADE (contract 3): the command runs normally, no bar,
-    # no error. One _GuardedErrStream guards the whole stderr surface of
-    # this run — bar writes, error echoes, NOTEs and the failure list
-    # share its closed flag (a dead pipe costs the echoes, never the run
-    # or its typed exit).
+    # no error. When the bar is active, one _GuardedErrStream guards
+    # this run's routed stderr surface — bar writes, error echoes, NOTEs
+    # and the failure list share its closed flag (a dead pipe costs the
+    # echoes, never the run or its typed exit); with the bar inactive
+    # those echoes keep the plain #61 posture (byte-identical).
     _stream = _GuardedErrStream()
+    # The bar's total: the backup's exact msg-db row count, capped at the
+    # --max-messages bound when set (min of two exact counts — still
+    # never a fake) so a bounded smoke run reads 1/1, not 1/50000.
+    _total = _gyb_row_total(root / DB_FILENAME)
+    if _total is not None and max_messages is not None:
+        _total = min(_total, max_messages)
     _bar = (
         LiveBar(
             _stream.raw,
@@ -681,14 +696,15 @@ def dataset_import_gyb(
                 "skipped_draft_chat",
                 "failed",
             ),
-            total=_gyb_row_total(root / DB_FILENAME),
+            total=_total,
+            encoding=sys.stderr.encoding,  # glyph pair for the target stream
         )
         if progress and _stderr_is_tty()
         else None
     )
     _err = _stream.echo if _bar is not None else _echo_stderr
 
-    def _bar_row(_mid: str, snap: GybProgressSnapshot) -> None:
+    def _bar_tick(snap: GybProgressSnapshot) -> None:
         if _bar is None:
             return
         _bar.tick(
@@ -699,19 +715,11 @@ def dataset_import_gyb(
             failed=snap.failed_count,
         )
 
-    def _bar_page(snap: GybProgressSnapshot) -> None:
-        if _bar is None:
-            return
-        _bar.tick(
-            scanned=snap.scanned,
-            written=snap.written,
-            skipped_present=snap.skipped_present,
-            skipped_draft_chat=snap.skipped_draft_chat,
-            failed=snap.failed_count,
-        )
+    def _bar_row(_mid: str, snap: GybProgressSnapshot) -> None:
+        _bar_tick(snap)
 
     on_row = _bar_row if _bar is not None else None
-    on_page = _bar_page if _bar is not None else None
+    on_page = _bar_tick if _bar is not None else None
     try:
         stats = import_gyb(
             root,

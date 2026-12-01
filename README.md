@@ -170,8 +170,8 @@ label names containing commas cannot be expressed via the flag), and
 bar on STDERR — the backup's msg-db row count is the exact total (read by
 the CLI, so the engine stays I/O-free), refreshed at most every 100 ms;
 it renders only when stderr is a TTY, a silent no-op otherwise, and an
-aborted run shows its partial fraction, never a fake 100%;
-it does
+aborted run shows its partial fraction, never a fake 100%. `dataset
+import-gyb` does
 not write sidecars, so for GYB-only corpora `dataset analyze` withholds
 candidates unless you pass `--assume-no-filters` (an attestation that the
 mailbox has no labeling filters). `dataset sync-labels` walks the Gmail

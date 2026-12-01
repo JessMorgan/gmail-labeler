@@ -40,10 +40,13 @@ does not ship releases yet.
   immediately, finish forces the last) so GYB's per-row `on_row` cannot
   redraw the TTY per row; under `--max-messages` the determinate total
   is capped at the bound (min of two exact counts — a bounded smoke run
-  reads 1/1, not 1/50000); the glyph pair falls back to ASCII
-  (`#`/`-`) when the target stream's encoding cannot encode it
-  (non-UTF-8 TTYs), and the printed percent is derived from the glyph
-  (one slot = 5%) so bar and number can never disagree; **(d)
+  reads 1/1, not 1/50000) and the read itself happens only when the
+  bar is active (a default run does zero progress-related I/O); the
+  glyph pair falls back to ASCII (`#`/`-`) when the target stream's
+  encoding is known and cannot encode the block glyphs (e.g. a C/POSIX
+  TTY, encoding `ascii`; an unknown/None encoding keeps the block
+  pair), and the printed percent is derived from the glyph (one slot =
+  5%) so bar and number can never disagree; **(d)
   determinacy** — the import-gyb bar is
   DETERMINATE (the exact msg-db row count, read by the adapter in one
   read-only `COUNT(*)` so the engine stays I/O-free; unreadable/foreign

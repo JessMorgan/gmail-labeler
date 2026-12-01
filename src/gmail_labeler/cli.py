@@ -679,14 +679,19 @@ def dataset_import_gyb(
     # echoes, never the run or its typed exit); with the bar inactive
     # those echoes keep the plain #61 posture (byte-identical).
     _stream = _GuardedErrStream()
-    # The bar's total: the backup's exact msg-db row count, capped at the
-    # --max-messages bound when set (min of two exact counts — still
-    # never a fake) so a bounded smoke run reads 1/1, not 1/50000.
-    _total = _gyb_row_total(root / DB_FILENAME)
-    if _total is not None and max_messages is not None:
-        _total = min(_total, max_messages)
-    _bar = (
-        LiveBar(
+    # The bar's total: the backup's exact msg-db row count, capped at
+    # the --max-messages bound when set (min of two exact counts —
+    # still never a fake) so a bounded smoke run reads 1/1, not
+    # 1/50000. Computed ONLY when the bar is active (opt-in, default
+    # off): a default run does zero progress-related I/O (no second
+    # SQLite connection, no COUNT(*) — a locked backup's ~5 s busy-
+    # timeout belongs to the engine's own read, not the bar's).
+    _bar = None
+    if progress and _stderr_is_tty():
+        _total = _gyb_row_total(root / DB_FILENAME)
+        if _total is not None and max_messages is not None:
+            _total = min(_total, max_messages)
+        _bar = LiveBar(
             _stream.raw,
             title="import-gyb",
             fields=(
@@ -699,9 +704,6 @@ def dataset_import_gyb(
             total=_total,
             encoding=sys.stderr.encoding,  # glyph pair for the target stream
         )
-        if progress and _stderr_is_tty()
-        else None
-    )
     _err = _stream.echo if _bar is not None else _echo_stderr
 
     def _bar_tick(snap: GybProgressSnapshot) -> None:

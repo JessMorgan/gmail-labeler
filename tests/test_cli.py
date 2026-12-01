@@ -3866,6 +3866,39 @@ def test_import_gyb_progress_renders_determinate_bar(
     assert "████████████████████" in last  # full bar (20 blocks)
 
 
+def test_import_gyb_default_run_does_no_progress_related_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # opt-in, default off (contract 1): a default (no --progress) run
+    # does ZERO progress-related I/O — no second SQLite connection, no
+    # COUNT(*). The spy counts _gyb_row_total calls: 0 without the
+    # flag, 1 with it (TTY forced on).
+    import gmail_labeler.cli as cli
+
+    calls: list[str] = []
+
+    def spy(db_path: object) -> int:
+        calls.append(str(db_path))
+        return 1
+
+    monkeypatch.setattr(cli, "_gyb_row_total", spy)
+    gyb = _gyb_two_rows(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'[corpus]\ndir = "{tmp_path / "corpus"}"\n[gyb]\npath = "{gyb}"\n',
+        encoding="utf-8",
+    )
+    default_run = runner.invoke(app, ["dataset", "import-gyb", "--config", str(cfg)])
+    assert default_run.exit_code == 0, default_run.output
+    assert calls == []  # no progress-related I/O on the off path
+    _tty_on(monkeypatch)
+    on_run = runner.invoke(
+        app, ["dataset", "import-gyb", "--config", str(cfg), "--progress"]
+    )
+    assert on_run.exit_code == 0, on_run.output
+    assert len(calls) == 1  # the exact row count is read once, for the bar
+
+
 def test_import_gyb_progress_bounded_total_reads_1_of_1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

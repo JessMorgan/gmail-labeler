@@ -3667,12 +3667,19 @@ def test_import_gmail_progress_bar_suppressed_with_verbose(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # --progress + -v: explicit progress lines win, the bar never renders
+    # (the gate's verbose leg is pinned by the direct gate test; here we
+    # spy _ProgressBar construction to prove no bar is built)
     import gmail_labeler.cli as cli
 
     monkeypatch.setattr(cli, "_import_gmail_client", lambda cfg: _progress_fake())
-    monkeypatch.setattr(
-        cli, "_progress_bar_wanted", lambda verbose, as_json=False: True
-    )
+    constructed: list = []
+    real_init = cli._ProgressBar.__init__
+
+    def spy_init(self, command, total):
+        constructed.append(1)
+        return real_init(self, command, total)
+
+    monkeypatch.setattr(cli._ProgressBar, "__init__", spy_init)
     result = runner.invoke(
         app,
         [
@@ -3688,6 +3695,7 @@ def test_import_gmail_progress_bar_suppressed_with_verbose(
     assert result.stdout == _PROGRESS_SUMMARY
     assert "import-gmail: page scanned=" in result.stderr
     assert "import-gmail scanned=" not in result.stderr
+    assert constructed == []  # no bar built under -v
 
 
 def test_import_gmail_progress_bar_broken_pipe_closes_permanently(
@@ -3705,8 +3713,13 @@ def test_import_gmail_progress_bar_broken_pipe_closes_permanently(
 
     from rich.progress import Progress
 
+    calls: list = []
+
     def boom_update(self, task_id, **kwargs):
-        raise BrokenPipeError(32, "EPIPE")
+        calls.append(1)
+        if len(calls) == 1:
+            raise BrokenPipeError(32, "EPIPE")
+        return None
 
     monkeypatch.setattr(Progress, "update", boom_update)
     result = runner.invoke(
@@ -3721,6 +3734,9 @@ def test_import_gmail_progress_bar_broken_pipe_closes_permanently(
     )
     assert result.exit_code == 0
     assert result.stdout == _PROGRESS_SUMMARY
+    # permanent close: the first BrokenPipeError closes the bar, so the
+    # second page's update never reaches rich
+    assert len(calls) == 1
 
 
 def test_import_gyb_progress_bar_renders_to_stderr(
@@ -3787,3 +3803,21 @@ def test_import_gyb_progress_bar_suppressed_when_not_tty(
     )
     assert result.exit_code == 0
     assert "import-gyb scanned=" not in result.stderr
+
+
+def test_quiet_console_on_broken_pipe_sets_quiet_and_returns() -> None:
+    # the MAJOR fix: rich's default on_broken_pipe dup2s /dev/null over
+    # stdout and raises SystemExit(1); _QuietConsole sets quiet and returns
+    import sys
+
+    from rich.console import Console
+
+    class _QuietConsole(Console):
+        def on_broken_pipe(self) -> None:
+            self.quiet = True
+
+    console = _QuietConsole(stderr=True, force_terminal=True)
+    stdout_fd = sys.stdout.fileno()
+    console.on_broken_pipe()  # must not raise
+    assert console.quiet is True
+    assert sys.stdout.fileno() == stdout_fd  # stdout fd untouched

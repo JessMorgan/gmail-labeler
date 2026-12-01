@@ -118,8 +118,8 @@ class GybProgressSnapshot:
     are metadata, never content (invariant #5), so the engine stays I/O-free
     (CODING-STANDARDS: pure core, bounded adapters print). ``total`` is the
     exact msg-db row count (the one determinate total this source has); it
-    is 0 only when the caller wired no callbacks (the default path never
-    pays the extra read)."""
+    is 0 only when the caller wired no callbacks (the default path skips
+    the append)."""
 
     scanned: int
     written: int
@@ -322,9 +322,10 @@ def import_gyb(
     """Import the backup into the corpus store. Returns counts + failures.
 
     Progress callbacks (#62, opt-in): ``on_page`` receives a fresh
-    GybProgressSnapshot once at loop start (with the exact ``total``) and
-    once at the end (final counts), and on the early-return paths (the
-    max_messages bound) so operators see final counts before the summary —
+    GybProgressSnapshot once the first row is scanned (with the exact
+    ``total``) and once at the end (final counts), and on the early-return
+    paths (the max_messages bound) so operators see final counts before
+    the summary —
     EXCEPT the ``max_messages <= 0`` no-op, which fires nothing. ``on_row``
     receives (message id, snapshot) per row once the outcome is decided,
     from the same frozen-snapshot discipline as the Gmail import's seam:

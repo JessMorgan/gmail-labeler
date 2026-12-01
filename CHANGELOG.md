@@ -13,7 +13,8 @@ does not ship releases yet.
   closes at the end of the run; stdout and exit codes are unchanged).
   import-gmail consumes the #61 seam exactly (fresh `ProgressSnapshot`s
   only; the displayable retry total via `retried_total()`, never a
-  hand-rolled offset); import-gyb gains twin optional `on_page`/`on_row`
+  hand-rolled offset — the bar renders scanned/written/failed, the stdout
+  summary carries the full count set); import-gyb gains twin optional `on_page`/`on_row`
   callbacks (frozen `GybProgressSnapshot`, slots, ints-only counts, fresh
   per fire, no bodies/subjects — message ids ride the row callback's
   separate argument). Suppression is silent downgrade: no bar, no error,
@@ -24,7 +25,7 @@ does not ship releases yet.
   - Refresh throttle: rich's `refresh_per_second=10` — smooth enough to
     read, cheap enough to not spam a slow pipe.
   - Single task, one line: description carries the counts (scanned/written/
-    skipped/failed/retried), bar + TaskProgressColumn + TimeElapsedColumn.
+    failed), bar + TaskProgressColumn + TimeElapsedColumn.
   - Determinate for gyb (msg-db row count is exact), indeterminate for
     gmail (the client carries no resultSizeEstimate — no total is faked).
   - Post-run summary: unchanged stdout line; the bar closes silently.

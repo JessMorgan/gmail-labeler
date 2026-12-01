@@ -218,19 +218,6 @@ def make_guarded_emit() -> Callable[[str], None]:
     return emit
 
 
-class _QuietConsole(Console):
-    """A rich Console that never exits on a dead pipe.
-
-    rich's default ``on_broken_pipe`` dup2s /dev/null over stdout and
-    raises SystemExit(1) — a dying terminal would kill the run with an
-    empty stdout, the exact guarantee #61 established and #62's docs
-    repeat. This subclass sets ``quiet`` and returns instead: the bar
-    stops rendering, the run continues to its typed outcome."""
-
-    def on_broken_pipe(self) -> None:
-        self.quiet = True
-
-
 class _ProgressBar:
     """Live single-task bar on STDERR (#62) — the Progress Seam's rendering
     consumer. Built only when the caller's gate says the bar is wanted
@@ -249,6 +236,19 @@ class _ProgressBar:
             TextColumn,
             TimeElapsedColumn,
         )
+
+        class _QuietConsole(Console):
+            """A rich Console that never exits on a dead pipe.
+
+            rich's default ``on_broken_pipe`` dup2s /dev/null over stdout
+            and raises SystemExit(1) — a dying terminal would kill the run
+            with an empty stdout, the exact guarantee #61 established and
+            #62's docs repeat. This subclass sets ``quiet`` and returns
+            instead: the bar stops rendering, the run continues to its
+            typed outcome."""
+
+            def on_broken_pipe(self) -> None:
+                self.quiet = True
 
         self._console = _QuietConsole(stderr=True)
         self._progress = Progress(
@@ -286,7 +286,7 @@ class _ProgressBar:
 
     def close(self) -> None:
         self._closed = True
-        with contextlib.suppress(BrokenPipeError, SystemExit):
+        with contextlib.suppress(BrokenPipeError):
             self._progress.stop()
 
 
@@ -428,9 +428,9 @@ def dataset_import_gmail(
         "--progress",
         help=(
             "Render a live progress bar on STDERR (opt-in, default off). "
-            "Suppressed silently when stderr is not a TTY, when -v/-vv is "
-            "active (explicit progress lines win), or on --json output "
-            "paths; stdout and exit codes are unchanged (ticket #62)"
+            "Suppressed silently when stderr is not a TTY or when -v/-vv is "
+            "active (explicit progress lines win); stdout and exit codes "
+            "are unchanged (ticket #62)"
         ),
     ),
 ) -> None:
@@ -585,8 +585,8 @@ def dataset_import_gyb(
         "--progress",
         help=(
             "Render a live progress bar on STDERR (opt-in, default off). "
-            "Suppressed silently when stderr is not a TTY or on --json "
-            "output paths; stdout and exit codes are unchanged (ticket #62)"
+            "Suppressed silently when stderr is not a TTY; stdout and exit "
+            "codes are unchanged (ticket #62)"
         ),
     ),
 ) -> None:
